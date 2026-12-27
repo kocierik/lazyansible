@@ -55,6 +55,8 @@ type GalaxyOverlay struct {
 
 	cursor  int
 	loading bool
+	// installing tells an install from a list refresh.
+	installing bool
 
 	input textinput.Model
 
@@ -135,6 +137,7 @@ func (g *GalaxyOverlay) Update(msg tea.Msg) tea.Cmd {
 
 	case galaxyInstallDoneMsg:
 		g.loading = false
+		g.installing = false
 		lines := strings.Split(strings.TrimRight(m.output, "\n"), "\n")
 		g.lastInstallOutput = lines
 		g.lastInstallOK = m.err == nil
@@ -182,8 +185,8 @@ func (g *GalaxyOverlay) updateList(key tea.KeyMsg) tea.Cmd {
 				g.cursor = 0
 			}
 		default:
-			if key.Type == tea.KeyRunes {
-				g.filterQuery += key.String()
+			if key.Type == tea.KeyRunes || key.Type == tea.KeySpace {
+				g.filterQuery += string(key.Runes)
 				g.cursor = 0
 			}
 		}
@@ -193,6 +196,9 @@ func (g *GalaxyOverlay) updateList(key tea.KeyMsg) tea.Cmd {
 	// ── Normal list navigation ────────────────────────────────────────────
 	list := g.filteredList()
 	switch key.String() {
+	case "esc":
+		g.filterQuery = ""
+		g.cursor = 0
 	case "/":
 		g.filterActive = true
 		g.filterQuery = ""
@@ -236,6 +242,8 @@ func (g *GalaxyOverlay) updateInstallForm(key tea.KeyMsg) tea.Cmd {
 	switch key.String() {
 	case "esc":
 		g.mode = galaxyModeList
+	case "tab":
+		g.tab = galaxyTabCollections - g.tab // the other one of the two
 	case "enter":
 		name := strings.TrimSpace(g.input.Value())
 		if name == "" {
@@ -243,6 +251,7 @@ func (g *GalaxyOverlay) updateInstallForm(key tea.KeyMsg) tea.Cmd {
 			return nil
 		}
 		g.loading = true
+		g.installing = true
 		g.lastInstallName = name
 		g.mode = galaxyModeList
 		isCol := g.tab == galaxyTabCollections
@@ -325,7 +334,7 @@ func (g *GalaxyOverlay) View() string {
 		sb.WriteString(overlayMutedStyle.Render(example) + "\n")
 		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#4B5563")).Render("runs: "+cmd) + "\n\n")
 		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color("#F59E0B")).Render(note) + "\n\n")
-		sb.WriteString(overlayHintStyle.Render("[enter] install  [tab] switch to Collections tab  [esc] cancel"))
+		sb.WriteString(overlayHintStyle.Render("[enter] install  [tab] roles / collections  [esc] cancel"))
 		return overlayBoxStyle.Width(boxW).Height(boxH).Render(sb.String())
 	}
 
@@ -336,7 +345,11 @@ func (g *GalaxyOverlay) View() string {
 
 	// ── Loading spinner ───────────────────────────────────────────────────
 	if g.loading {
-		sb.WriteString(overlayMutedStyle.Render(fmt.Sprintf("Installing %s…", g.lastInstallName)) + "\n")
+		what := "Loading roles and collections…"
+		if g.installing {
+			what = fmt.Sprintf("Installing %s…", g.lastInstallName)
+		}
+		sb.WriteString(overlayMutedStyle.Render(what) + "\n")
 		sb.WriteString("\n" + overlayHintStyle.Render("[esc] close"))
 		return overlayBoxStyle.Width(boxW).Height(boxH).Render(sb.String())
 	}

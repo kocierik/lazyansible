@@ -6,8 +6,6 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
-
-	"github.com/kocierik/lazyansible/internal/vault"
 )
 
 // VaultPasswordMsg is sent when the user confirms the vault password.
@@ -31,17 +29,6 @@ func newVaultOverlay(width, height int) *VaultOverlay {
 	ti.Focus()
 
 	return &VaultOverlay{input: ti, width: width, height: height}
-}
-
-// Scan detects vault-encrypted files in workDir and returns true if any exist.
-func (v *VaultOverlay) Scan(workDir string) bool {
-	v.encryptedFiles = vault.FindEncryptedFiles(workDir)
-	return len(v.encryptedFiles) > 0
-}
-
-// HasEncryptedFiles returns true if the last Scan found vault files.
-func (v *VaultOverlay) HasEncryptedFiles() bool {
-	return len(v.encryptedFiles) > 0
 }
 
 func (v *VaultOverlay) Reset() {

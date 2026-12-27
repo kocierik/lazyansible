@@ -13,9 +13,9 @@ import (
 // Record holds metadata about a single playbook or ad-hoc run.
 type Record struct {
 	ID           string            `json:"id"`
-	Kind         string            `json:"kind"` // "playbook" | "adhoc"
+	Kind         string            `json:"kind"` // "playbook" | "adhoc" | "role"
 	PlaybookName string            `json:"playbook_name"`
-	PlaybookPath string            `json:"playbook_path"`
+	PlaybookPath string            `json:"playbook_path"` // role directory for kind "role"
 	Inventory    string            `json:"inventory"`
 	Limit        string            `json:"limit,omitempty"`
 	Tags         string            `json:"tags,omitempty"`
@@ -24,6 +24,8 @@ type Record struct {
 	DiffMode     bool              `json:"diff_mode,omitempty"`
 	Module       string            `json:"module,omitempty"` // ad-hoc
 	Args         string            `json:"args,omitempty"`   // ad-hoc
+	Become       bool              `json:"become,omitempty"` // ad-hoc
+	Canceled     bool              `json:"canceled,omitempty"`
 	StartTime    time.Time         `json:"start_time"`
 	EndTime      time.Time         `json:"end_time"`
 	ExitCode     int               `json:"exit_code"`
@@ -41,6 +43,9 @@ func (r *Record) Duration() string {
 
 // Result returns a short result string for display.
 func (r *Record) Result() string {
+	if r.Canceled {
+		return "stopped"
+	}
 	if r.ExitCode == 0 {
 		return "ok"
 	}
@@ -76,7 +81,7 @@ func Save(r *Record) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(d, filename), data, 0o644)
+	return os.WriteFile(filepath.Join(d, filename), data, 0o600) // extra vars may hold secrets
 }
 
 // Load returns all history records sorted by StartTime descending (newest first).

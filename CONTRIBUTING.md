@@ -24,7 +24,7 @@ go build -o lazyansible ./cmd/lazyansible
 ./lazyansible -i ansible/inventories/local.ini -d ansible/playbooks/
 ```
 
-**Requirements:** Go 1.22+, `ansible-playbook` in `$PATH`.
+**Requirements:** Go 1.24+, `ansible-playbook` in `$PATH`.
 
 ## Release (maintainers)
 

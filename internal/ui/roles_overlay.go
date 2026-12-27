@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -52,10 +51,17 @@ func (o *RolesOverlay) Load(rolesDir, inventory, limit string) {
 	o.cursor = 0
 	o.detailOff = 0
 	o.pane = 0
+	o.stopFilter()
 
 	r, err := roles.Scan(rolesDir)
 	o.roles = r
 	o.err = err
+}
+
+func (o *RolesOverlay) stopFilter() {
+	o.filtering = false
+	o.filter.Blur()
+	o.filter.SetValue("")
 }
 
 func (o *RolesOverlay) visible() []*roles.Role {
@@ -91,16 +97,31 @@ func (o *RolesOverlay) Update(msg tea.Msg) tea.Cmd {
 		return nil
 	}
 
-	switch key.String() {
-	case "/":
-		o.filtering = !o.filtering
-		if o.filtering {
-			o.filter.Focus()
-		} else {
-			o.filter.Blur()
-			o.filter.SetValue("")
+	// While filtering, letters are text; arrows, tab and enter still navigate.
+	if o.filtering && o.pane == 0 {
+		switch key.String() {
+		case "esc":
+			o.stopFilter()
+			o.cursor = 0
+			return nil
+		case "up", "down", "tab", "enter":
+		default:
+			var cmd tea.Cmd
+			o.filter, cmd = o.filter.Update(msg)
+			o.cursor = 0
+			return cmd
 		}
+	}
+
+	switch key.String() {
+	case "esc":
+		o.stopFilter()
+		o.cursor = 0
 		return nil
+	case "/":
+		o.filtering = true
+		o.pane = 0
+		return o.filter.Focus()
 
 	case "tab":
 		if o.pane == 0 {
@@ -145,12 +166,6 @@ func (o *RolesOverlay) Update(msg tea.Msg) tea.Cmd {
 		case "G":
 			if len(vis) > 0 {
 				o.cursor = len(vis) - 1
-			}
-		default:
-			if o.filtering {
-				var cmd tea.Cmd
-				o.filter, cmd = o.filter.Update(msg)
-				return cmd
 			}
 		}
 	} else {
@@ -330,18 +345,16 @@ func (o *RolesOverlay) renderDetail(w, h int) string {
 
 // GenerateTempPlaybook creates a temporary playbook YAML that applies the role.
 // The caller must delete the file after use.
-func GenerateTempPlaybook(roleName, rolePath, hosts string) (string, error) {
+func GenerateTempPlaybook(roleName, hosts string) (string, error) {
 	if hosts == "" {
 		hosts = "all"
 	}
-	// We need to point to the role by absolute path using roles_path trick.
-	rolesDir := filepath.Dir(rolePath)
 	content := fmt.Sprintf(`---
 - name: "lazyansible: run role %s"
-  hosts: %s
+  hosts: %q
   gather_facts: true
   roles:
-    - role: %s
+    - role: %q
 `, roleName, hosts, roleName)
 
 	f, err := os.CreateTemp("", "lazyansible-role-*.yml")
@@ -352,17 +365,9 @@ func GenerateTempPlaybook(roleName, rolePath, hosts string) (string, error) {
 	if _, err := f.WriteString(content); err != nil {
 		return "", err
 	}
-	_ = rolesDir // used by caller to set ANSIBLE_ROLES_PATH env var
 	return f.Name(), nil
 }
 
 var roleNameStyle = lipgloss.NewStyle().
 	Foreground(lipgloss.Color("#7C3AED")).
 	Bold(true)
-
-func max(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}

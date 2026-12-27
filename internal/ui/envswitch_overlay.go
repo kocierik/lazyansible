@@ -53,9 +53,15 @@ func (o *EnvSwitchOverlay) Scan(workDir, activePath string) {
 			Active: p == activePath,
 		}
 		// Quick parse for counts.
-		if inv, err := inventory.Parse(p); err == nil {
+		inv, err := inventory.Parse(p)
+		if err == nil {
 			e.HostCount = len(inv.Hosts)
 			e.GroupCount = len(inv.Groups)
+		}
+		// Any YAML file is a candidate: drop those that turn out to be
+		// playbooks, compose files and the like.
+		if ext := filepath.Ext(p); e.HostCount == 0 && !e.Active && (ext == ".yml" || ext == ".yaml" || ext == ".ini") {
+			continue
 		}
 		o.entries = append(o.entries, e)
 		if e.Active {
@@ -163,25 +169,8 @@ func discoverAllInventories(dir string) []string {
 		}
 	}
 
-	// Standard names at root.
-	for _, name := range []string{
-		"inventory", "hosts",
-		"inventory.ini",
-		"inventory.yml", "inventory.yaml",
-		"inventory.json", "hosts.json",
-		"hosts.yml", "hosts.yaml",
-	} {
-		add(filepath.Join(dir, name))
-	}
-
-	// Scan inventories/ subdirectory.
-	invDir := filepath.Join(dir, "inventories")
-	if entries, err := os.ReadDir(invDir); err == nil {
-		for _, e := range entries {
-			if !e.IsDir() {
-				add(filepath.Join(invDir, e.Name()))
-			}
-		}
+	for _, p := range inventory.Discover(dir) {
+		add(p)
 	}
 
 	// Also walk one level deep for any .ini/.yaml inventory files.

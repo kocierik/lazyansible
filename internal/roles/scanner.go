@@ -101,9 +101,14 @@ func guessModule(task map[string]interface{}) string {
 		"vars": true, "environment": true, "delegate_to": true,
 		"run_once": true, "any_errors_fatal": true, "block": true,
 		"rescue": true, "always": true, "loop_control": true,
+		"args": true, "until": true, "retries": true, "delay": true, "async": true,
+		"poll": true, "check_mode": true, "diff": true, "listen": true,
+		"delegate_facts": true, "connection": true, "become_method": true,
+		"become_flags": true, "module_defaults": true, "remote_user": true,
+		"throttle": true, "timeout": true, "ignore_unreachable": true,
 	}
 	for k := range task {
-		if !skip[k] {
+		if !skip[k] && !strings.HasPrefix(k, "with_") {
 			// Strip FQCN prefix (ansible.builtin.apt → apt).
 			parts := strings.Split(k, ".")
 			return parts[len(parts)-1]

@@ -19,15 +19,17 @@ type TagsOverlay struct {
 	selected map[string]bool
 	cursor   int
 	filter   textinput.Model
-	width    int
-	height   int
+
+	filtering bool // the filter input has the keyboard
+
+	width  int
+	height int
 }
 
 func newTagsOverlay(width, height int) *TagsOverlay {
 	ti := textinput.New()
 	ti.Placeholder = "filter tags…"
 	ti.Width = 30
-	ti.Focus()
 
 	return &TagsOverlay{
 		selected: make(map[string]bool),
@@ -37,10 +39,16 @@ func newTagsOverlay(width, height int) *TagsOverlay {
 	}
 }
 
-func (t *TagsOverlay) SetTags(tags []string) {
+// SetTags lists tags, with those in active already selected.
+func (t *TagsOverlay) SetTags(tags, active []string) {
 	t.allTags = tags
 	t.selected = make(map[string]bool)
+	for _, tag := range active {
+		t.selected[tag] = true
+	}
 	t.filter.SetValue("")
+	t.filter.Blur()
+	t.filtering = false
 	t.cursor = 0
 	t.applyFilter()
 }
@@ -78,7 +86,29 @@ func (t *TagsOverlay) Update(msg tea.Msg) tea.Cmd {
 		return cmd
 	}
 
+	if t.filtering {
+		switch key.String() {
+		case "enter", "esc":
+			t.filtering = false
+			t.filter.Blur()
+			if key.String() == "esc" {
+				t.filter.SetValue("")
+			}
+			t.applyFilter()
+			return nil
+		case "up", "down":
+		default:
+			var cmd tea.Cmd
+			t.filter, cmd = t.filter.Update(msg)
+			t.applyFilter()
+			return cmd
+		}
+	}
+
 	switch key.String() {
+	case "/":
+		t.filtering = true
+		return t.filter.Focus()
 	case "enter":
 		return func() tea.Msg {
 			return TagsConfirmedMsg{Tags: t.SelectedTagsString()}
@@ -109,12 +139,8 @@ func (t *TagsOverlay) Update(msg tea.Msg) tea.Cmd {
 		// Deselect all.
 		t.selected = make(map[string]bool)
 		return nil
-	default:
-		var cmd tea.Cmd
-		t.filter, cmd = t.filter.Update(msg)
-		t.applyFilter()
-		return cmd
 	}
+	return nil
 }
 
 func (t *TagsOverlay) View() string {
@@ -167,7 +193,7 @@ func (t *TagsOverlay) View() string {
 			lipgloss.NewStyle().Foreground(lipgloss.Color("#22C55E")).Render(sel) + "\n")
 	}
 
-	sb.WriteString("\n" + overlayHintStyle.Render("[space] toggle  [a] all  [A] none  [enter] confirm  [esc] cancel"))
+	sb.WriteString("\n" + overlayHintStyle.Render("[space] toggle  [/] filter  [a] all  [A] none  [enter] confirm"))
 
 	return overlayBoxStyle.
 		Width(boxW).

@@ -20,9 +20,15 @@ type StatusPanel struct {
 	width    int
 	height   int
 	cursor   int
+	top      int    // index of the first visible host
+	task     string // task currently running
 	running  bool
 	runStart time.Time
+	elapsed  time.Duration // of the finished run
 }
+
+// HostSelectedMsg asks to show only the log lines of one host.
+type HostSelectedMsg struct{ Host string }
 
 func NewStatusPanel(width, height int) *StatusPanel {
 	return &StatusPanel{
@@ -36,26 +42,61 @@ func (p *StatusPanel) SetSize(w, h int)  { p.width = w; p.height = h }
 func (p *StatusPanel) SetFocused(f bool) { p.focused = f }
 
 func (p *StatusPanel) SetRunning(running bool) {
-	p.running = running
 	if running {
 		p.runStart = time.Now()
+	} else if p.running {
+		p.elapsed = time.Since(p.runStart)
 	}
+	p.running = running
 }
 
-func (p *StatusPanel) UpdateHost(host string, status core.TaskStatus, task string) {
-	if _, ok := p.results[host]; !ok {
+func (p *StatusPanel) result(host string) *core.HostResult {
+	r, ok := p.results[host]
+	if !ok {
 		p.order = append(p.order, host)
-		p.results[host] = &core.HostResult{Host: host}
+		r = &core.HostResult{Host: host}
+		p.results[host] = r
 	}
-	r := p.results[host]
-	r.Status = status
-	r.TaskName = task
 	r.ChangedAt = time.Now()
+	return r
+}
+
+// UpdateHost counts one task result.
+func (p *StatusPanel) UpdateHost(host string, status core.TaskStatus, task string) {
+	r := p.result(host)
+	switch status {
+	case core.TaskStatusOK:
+		r.Counts.OK++
+	case core.TaskStatusChanged:
+		r.Counts.OK++
+		r.Counts.Changed++
+	case core.TaskStatusFailed:
+		r.Counts.Failed++
+	case core.TaskStatusUnreachable:
+		r.Counts.Unreachable++
+	case core.TaskStatusSkipped:
+		r.Counts.Skipped++
+	}
+	r.Status = r.Counts.Status()
+	r.TaskName = task
+}
+
+// SetTask shows which task ansible is working on.
+func (p *StatusPanel) SetTask(name string) { p.task = name }
+
+// SetRecap replaces the live counts with ansible's own totals, which also know
+// about ignored and rescued failures.
+func (p *StatusPanel) SetRecap(host string, c core.HostCounts) {
+	r := p.result(host)
+	r.Counts = c
+	r.Status = c.Status()
 }
 
 func (p *StatusPanel) Reset() {
 	p.results = make(map[string]*core.HostResult)
 	p.order = nil
+	p.cursor = 0
+	p.task = ""
 	p.running = false
 }
 
@@ -80,116 +121,121 @@ func (p *StatusPanel) HostStatsMap() map[string]string {
 	return m
 }
 
+// sortedHosts lists the hosts, most severe status first.
+func (p *StatusPanel) sortedHosts() []string {
+	hosts := append([]string(nil), p.order...)
+	sort.SliceStable(hosts, func(i, j int) bool {
+		return statusPriority(p.results[hosts[i]].Status) < statusPriority(p.results[hosts[j]].Status)
+	})
+	return hosts
+}
+
+// ClickRow moves the cursor to the host on the given content row.
+func (p *StatusPanel) ClickRow(row int) {
+	if i := p.top + row - statusHeaderRows; row >= statusHeaderRows && i < len(p.order) {
+		p.cursor = i
+	}
+}
+
 func (p *StatusPanel) Update(msg tea.Msg) tea.Cmd {
-	if !p.focused {
+	key, ok := msg.(tea.KeyMsg)
+	if !ok || !p.focused {
 		return nil
 	}
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
-		case "j", "down":
-			if p.cursor < len(p.results)-1 {
-				p.cursor++
-			}
-		case "k", "up":
-			if p.cursor > 0 {
-				p.cursor--
-			}
+	switch key.String() {
+	case "j", "down":
+		if p.cursor < len(p.order)-1 {
+			p.cursor++
+		}
+	case "k", "up":
+		if p.cursor > 0 {
+			p.cursor--
+		}
+	case "g", "home":
+		p.cursor = 0
+	case "G", "end":
+		p.cursor = max(0, len(p.order)-1)
+	case "enter":
+		if hosts := p.sortedHosts(); p.cursor < len(hosts) {
+			host := hosts[p.cursor]
+			return func() tea.Msg { return HostSelectedMsg{Host: host} }
 		}
 	}
 	return nil
 }
 
-func (p *StatusPanel) View() string {
-	var sb strings.Builder
-	// title is shown in the panel border; no need to repeat it here
+// statusHeaderRows is the number of rows above the host list.
+const statusHeaderRows = 2
 
-	if p.running {
-		elapsed := time.Since(p.runStart).Round(time.Second)
-		sb.WriteString(runningStyle.Render(fmt.Sprintf("▶ Running… %s", elapsed)) + "\n")
-	} else if len(p.results) == 0 {
-		sb.WriteString(mutedText("No run data yet."))
-		return sb.String()
+func (p *StatusPanel) View() string {
+	if !p.running && len(p.results) == 0 {
+		return mutedText("No run data yet.")
 	}
 
-	// Summary counts.
+	// Row 1: what is happening. Row 2: totals.
+	head := "Finished in " + p.elapsed.Round(time.Second).String()
+	if p.running {
+		head = "▶ " + time.Since(p.runStart).Round(time.Second).String()
+		if p.task != "" {
+			head += "  " + p.task
+		}
+	}
 	counts := map[core.TaskStatus]int{}
 	for _, r := range p.results {
 		counts[r.Status]++
 	}
 	var summary []string
-	if n := counts[core.TaskStatusOK]; n > 0 {
-		summary = append(summary, okStatusStyle.Render(fmt.Sprintf("ok=%d", n)))
+	for _, st := range []core.TaskStatus{core.TaskStatusUnreachable, core.TaskStatusFailed,
+		core.TaskStatusChanged, core.TaskStatusOK, core.TaskStatusSkipped} {
+		if n := counts[st]; n > 0 {
+			summary = append(summary, statusStyle(st).Render(fmt.Sprintf("%d %s", n, st)))
+		}
 	}
-	if n := counts[core.TaskStatusChanged]; n > 0 {
-		summary = append(summary, changedStatusStyle.Render(fmt.Sprintf("changed=%d", n)))
-	}
-	if n := counts[core.TaskStatusFailed]; n > 0 {
-		summary = append(summary, failedStatusStyle.Render(fmt.Sprintf("failed=%d", n)))
-	}
-	if len(summary) > 0 {
-		sb.WriteString(strings.Join(summary, " ") + "\n")
-	}
-
-	// Sort hosts by status priority (failed first, then changed, then ok).
-	hosts := make([]string, len(p.order))
-	copy(hosts, p.order)
-	sort.SliceStable(hosts, func(i, j int) bool {
-		si := statusPriority(p.results[hosts[i]].Status)
-		sj := statusPriority(p.results[hosts[j]].Status)
-		return si < sj
-	})
-
-	contentH := p.height - 6
-	if contentH < 1 {
-		contentH = 1
-	}
-	start := 0
-	if p.cursor >= contentH {
-		start = p.cursor - contentH + 1
-	}
-	end := start + contentH
-	if end > len(hosts) {
-		end = len(hosts)
+	clip := lipgloss.NewStyle().MaxWidth(p.width)
+	lines := []string{
+		runningStyle.Render(truncate(head, p.width)),
+		clip.Render(strings.Join(summary, "  ")),
 	}
 
+	hosts := p.sortedHosts()
+	start, end := window(p.cursor, len(hosts), p.height-statusHeaderRows)
+	p.top = start
+	const badgeW = 11 // "UNREACHABLE"
+	nameW := min(28, max(8, p.width-badgeW-22))
 	for i := start; i < end; i++ {
-		host := hosts[i]
-		r := p.results[host]
-		selected := i == p.cursor
-
-		statusBadge := renderStatusBadge(r.Status)
-		hostText := fmt.Sprintf("%-20s %s", truncate(host, 20), statusBadge)
-		if r.TaskName != "" {
-			hostText += "\n" + mutedText("  └ "+truncate(r.TaskName, p.width-8))
+		r := p.results[hosts[i]]
+		name := lipgloss.NewStyle().Width(nameW).Render(truncate(hosts[i], nameW))
+		if i == p.cursor && p.focused {
+			name = lipgloss.NewStyle().Width(nameW).Bold(true).
+				Background(lipgloss.Color("#374151")).Render(truncate(hosts[i], nameW))
 		}
-
-		if selected && p.focused {
-			sb.WriteString(lipgloss.NewStyle().
-				Background(lipgloss.Color("#1F2937")).
-				Render(hostText) + "\n")
-		} else {
-			sb.WriteString(hostText + "\n")
+		c := r.Counts
+		totals := ""
+		if n := c.Failed + c.Unreachable; n > 0 {
+			totals += fmt.Sprintf(" fail=%d", n)
 		}
+		if c.Changed > 0 {
+			totals += fmt.Sprintf(" ch=%d", c.Changed)
+		}
+		totals += fmt.Sprintf(" ok=%d", c.OK)
+		badge := statusStyle(r.Status).Width(badgeW).Render(strings.ToUpper(r.Status.String()))
+		lines = append(lines, clip.Render(name+" "+badge+hostStyle.Render(totals)))
 	}
-
-	return sb.String()
+	return strings.Join(lines, "\n")
 }
 
-func renderStatusBadge(s core.TaskStatus) string {
+func statusStyle(s core.TaskStatus) lipgloss.Style {
 	switch s {
 	case core.TaskStatusOK:
-		return okStatusStyle.Render("OK")
+		return okStatusStyle
 	case core.TaskStatusChanged:
-		return changedStatusStyle.Render("CHANGED")
+		return changedStatusStyle
 	case core.TaskStatusFailed:
-		return failedStatusStyle.Render("FAILED")
-	case core.TaskStatusSkipped:
-		return skippedStatusStyle.Render("SKIPPED")
+		return failedStatusStyle
 	case core.TaskStatusUnreachable:
-		return unreachableStatusStyle.Render("UNREACHABLE")
+		return unreachableStatusStyle
 	default:
-		return mutedText("PENDING")
+		return skippedStatusStyle
 	}
 }
 
@@ -208,14 +254,6 @@ func statusPriority(s core.TaskStatus) int {
 	default:
 		return 5
 	}
-}
-
-func truncate(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
-	}
-	return string(runes[:max-1]) + "…"
 }
 
 var (

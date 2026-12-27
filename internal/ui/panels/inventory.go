@@ -13,11 +13,9 @@ import (
 
 // InventoryNode is a flattened row in the inventory tree.
 type InventoryNode struct {
-	Kind     string // "group" | "host"
-	Name     string
-	Indent   int
-	Expanded bool
-	Parent   string
+	Kind   string // "group" | "host"
+	Name   string
+	Indent int
 }
 
 // InventoryPanel renders the inventory tree.
@@ -25,8 +23,10 @@ type InventoryPanel struct {
 	inventory *core.Inventory
 	nodes     []InventoryNode
 	cursor    int
-	// Track which groups are collapsed.
+	top       int // index of the first visible node
 	collapsed map[string]bool
+	limited   map[string]bool // hosts and groups in the current run limit
+	filter    lineFilter
 	width     int
 	height    int
 	focused   bool
@@ -52,157 +52,181 @@ func (p *InventoryPanel) SetFocused(f bool) { p.focused = f }
 
 func (p *InventoryPanel) SetInventory(inv *core.Inventory) {
 	p.inventory = inv
-	p.cursor = 0
 	p.buildNodes()
 }
 
-func (p *InventoryPanel) SelectedHost() string {
-	if p.cursor < len(p.nodes) && p.nodes[p.cursor].Kind == "host" {
+// SetLimit marks the hosts and groups named in a --limit value.
+func (p *InventoryPanel) SetLimit(limit string) {
+	p.limited = make(map[string]bool)
+	for _, name := range strings.Split(limit, ",") {
+		p.limited[name] = true
+	}
+}
+
+// FilterActive reports whether the filter input has the keyboard.
+func (p *InventoryPanel) FilterActive() bool { return p.filter.active }
+
+// ClearFilter removes the filter and reports whether there was one.
+func (p *InventoryPanel) ClearFilter() bool {
+	had := p.filter.query != ""
+	p.filter = lineFilter{}
+	p.buildNodes()
+	return had
+}
+
+func (p *InventoryPanel) SelectedHost() string { return p.selected("host") }
+
+func (p *InventoryPanel) SelectedGroup() string { return p.selected("group") }
+
+func (p *InventoryPanel) selected(kind string) string {
+	if p.cursor < len(p.nodes) && p.nodes[p.cursor].Kind == kind {
 		return p.nodes[p.cursor].Name
 	}
 	return ""
 }
 
-func (p *InventoryPanel) SelectedGroup() string {
-	if p.cursor < len(p.nodes) && p.nodes[p.cursor].Kind == "group" {
-		return p.nodes[p.cursor].Name
+// ClickRow moves the cursor to the node on the given content row.
+func (p *InventoryPanel) ClickRow(row int) {
+	if p.filter.shown() {
+		row--
 	}
-	return ""
+	if i := p.top + row; row >= 0 && i < len(p.nodes) {
+		p.cursor = i
+	}
 }
 
 // buildNodes flattens the inventory tree into a list of renderable nodes.
+// "all" is the root; groups without a parent hang below it.
 func (p *InventoryPanel) buildNodes() {
 	p.nodes = nil
+	defer func() { p.cursor = max(0, min(p.cursor, len(p.nodes)-1)) }()
 	if p.inventory == nil {
 		return
 	}
-	for _, groupName := range p.inventory.OrderedGroups {
-		g, ok := p.inventory.Groups[groupName]
-		if !ok {
-			continue
-		}
-		collapsed := p.collapsed[groupName]
-		hostCount := len(g.Hosts)
-		label := fmt.Sprintf("%s (%d)", groupName, hostCount)
-
-		var prefix string
-		if collapsed {
-			prefix = "▶ "
-		} else {
-			prefix = "▼ "
-		}
-
-		p.nodes = append(p.nodes, InventoryNode{
-			Kind:     "group",
-			Name:     groupName,
-			Indent:   0,
-			Expanded: !collapsed,
-			Parent:   "",
-		})
-		_ = label
-		_ = prefix
-
-		if collapsed {
-			continue
-		}
-
-		for _, hostName := range g.Hosts {
-			p.nodes = append(p.nodes, InventoryNode{
-				Kind:   "host",
-				Name:   hostName,
-				Indent: 1,
-				Parent: groupName,
-			})
+	hasParent := map[string]bool{"all": true}
+	for _, g := range p.inventory.Groups {
+		for _, c := range g.Children {
+			hasParent[c] = true
 		}
 	}
+
+	onPath := map[string]bool{} // guards against cyclic groups
+	var visit func(name string, indent int, parentMatches bool)
+	visit = func(name string, indent int, parentMatches bool) {
+		g := p.inventory.Groups[name]
+		if g == nil || onPath[name] {
+			return
+		}
+		onPath[name] = true
+		defer delete(onPath, name)
+
+		children, hosts := g.Children, g.Hosts
+		if name == "all" {
+			children, hosts = nil, nil
+			for _, n := range p.inventory.OrderedGroups {
+				if !hasParent[n] {
+					children = append(children, n)
+				}
+			}
+			for _, h := range g.Hosts {
+				if gs := p.inventory.Hosts[h].Groups; len(gs) == 0 || len(gs) == 1 && gs[0] == "all" {
+					hosts = append(hosts, h)
+				}
+			}
+		}
+
+		filtering := p.filter.query != ""
+		matches := parentMatches || filtering && p.filter.matches(name)
+		at := len(p.nodes)
+		p.nodes = append(p.nodes, InventoryNode{Kind: "group", Name: name, Indent: indent})
+		if p.collapsed[name] && !filtering {
+			return
+		}
+		for _, c := range children {
+			visit(c, indent+1, matches)
+		}
+		for _, h := range hosts {
+			if !filtering || matches || p.filter.matches(h) {
+				p.nodes = append(p.nodes, InventoryNode{Kind: "host", Name: h, Indent: indent + 1})
+			}
+		}
+		if filtering && !matches && len(p.nodes) == at+1 {
+			p.nodes = p.nodes[:at] // nothing below matched
+		}
+	}
+	visit("all", 0, false)
 }
 
 // Update handles keyboard input for the inventory panel.
 func (p *InventoryPanel) Update(msg tea.Msg) tea.Cmd {
-	if !p.focused {
+	key, ok := msg.(tea.KeyMsg)
+	if !ok || !p.focused {
 		return nil
 	}
-	switch msg := msg.(type) {
-	case tea.KeyMsg:
-		switch msg.String() {
-		case "j", "down":
-			if p.cursor < len(p.nodes)-1 {
-				p.cursor++
-			}
-		case "k", "up":
-			if p.cursor > 0 {
-				p.cursor--
-			}
-		case "enter", " ":
-			if p.cursor < len(p.nodes) && p.nodes[p.cursor].Kind == "group" {
-				name := p.nodes[p.cursor].Name
-				p.collapsed[name] = !p.collapsed[name]
-				p.buildNodes()
-			}
-		case "g":
-			p.cursor = 0
-		case "G":
-			p.cursor = len(p.nodes) - 1
+	if p.filter.active {
+		p.filter.update(key)
+		p.cursor = 0
+		p.buildNodes()
+		return nil
+	}
+	switch key.String() {
+	case "/":
+		p.filter.active = true
+	case "j", "down":
+		if p.cursor < len(p.nodes)-1 {
+			p.cursor++
 		}
+	case "k", "up":
+		if p.cursor > 0 {
+			p.cursor--
+		}
+	case " ":
+		if name := p.SelectedGroup(); name != "" {
+			p.collapsed[name] = !p.collapsed[name]
+			p.buildNodes()
+		}
+	case "g", "home":
+		p.cursor = 0
+	case "G", "end":
+		p.cursor = max(0, len(p.nodes)-1)
 	}
 	return nil
 }
 
 // View renders the inventory panel.
 func (p *InventoryPanel) View() string {
-	if p.inventory == nil {
-		return mutedText("No inventory loaded.\nUse -i flag or place inventory in current dir.")
+	if p.inventory == nil || len(p.inventory.Hosts) == 0 {
+		return mutedText("No hosts. Use -i <file>\nor press N to pick one.")
 	}
 
 	var sb strings.Builder
-	// title is shown in the panel border; no need to repeat it here
-
-	// Determine visible slice.
-	contentH := p.height - 4 // border + title
-	if contentH < 1 {
-		contentH = 1
+	contentH := p.height
+	if p.filter.shown() {
+		sb.WriteString(p.filter.view(p.width) + "\n")
+		contentH--
 	}
-	start := 0
-	if p.cursor >= contentH {
-		start = p.cursor - contentH + 1
-	}
-	end := start + contentH
-	if end > len(p.nodes) {
-		end = len(p.nodes)
-	}
+	start, end := window(p.cursor, len(p.nodes), contentH)
+	p.top = start
 
 	for i := start; i < end; i++ {
 		node := p.nodes[i]
-		selected := i == p.cursor
-
-		var line string
-		switch node.Kind {
-		case "group":
-			g := p.inventory.Groups[node.Name]
-			collapsed := p.collapsed[node.Name]
-			arrow := "▼"
-			if collapsed {
-				arrow = "▶"
+		icon, suffix, style := "•", "", hostStyle
+		if node.Kind == "group" {
+			icon, style = "▼", groupStyle
+			if p.collapsed[node.Name] && p.filter.query == "" {
+				icon = "▶"
 			}
-			count := len(g.Hosts)
-			text := fmt.Sprintf("%s %s (%d)", arrow, node.Name, count)
-			if selected && p.focused {
-				line = selectedGroupStyle.Render(text)
-			} else {
-				line = groupStyle.Render(text)
-			}
-		case "host":
-			indent := strings.Repeat("  ", node.Indent)
-			text := indent + "• " + node.Name
-			if selected && p.focused {
-				line = selectedHostStyle.Render(text)
-			} else {
-				line = hostStyle.Render(text)
-			}
+			suffix = fmt.Sprintf(" (%d)", len(p.inventory.GroupHosts(node.Name)))
 		}
-		sb.WriteString(line + "\n")
+		if p.limited[node.Name] {
+			icon, style = "✓", limitedStyle
+		}
+		if i == p.cursor && p.focused {
+			style = style.Background(lipgloss.Color("#374151")).Bold(true)
+		}
+		name := strings.Repeat("  ", node.Indent) + icon + " " + node.Name
+		sb.WriteString(style.Render(truncate(name, p.width-len(suffix))+suffix) + "\n")
 	}
-
 	return sb.String()
 }
 
@@ -211,18 +235,11 @@ var (
 			Foreground(lipgloss.Color("#7C3AED")).
 			Bold(true)
 
-	selectedGroupStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#06B6D4")).
-				Bold(true).
-				Background(lipgloss.Color("#1F2937"))
-
 	hostStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#D1D5DB"))
 
-	selectedHostStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#F9FAFB")).
-				Bold(true).
-				Background(lipgloss.Color("#1F2937"))
+	limitedStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#22C55E"))
 )
 
 func mutedText(s string) string {
