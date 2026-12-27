@@ -1,6 +1,19 @@
 package runner
 
-import "os/exec"
+import (
+	"os/exec"
+	"strconv"
+)
 
-func isolate(*exec.Cmd)   {}
+// isolate makes stopping the run end its child processes too: Windows only
+// kills the process it is given.
+func isolate(cmd *exec.Cmd) {
+	cmd.Cancel = func() error {
+		if exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid)).Run() == nil {
+			return nil
+		}
+		return cmd.Process.Kill()
+	}
+}
+
 func killGroup(*exec.Cmd) {}
