@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/kocierik/lazyansible/internal/core"
@@ -65,8 +66,13 @@ func exportRunMarkdown(workDir string, rec *history.Record, lines []core.LogLine
 		if len(rec.HostStats) > 0 {
 			app("## Host status\n\n")
 			app("| Host | Status |\n|---|---|\n")
-			for host, status := range rec.HostStats {
-				app(fmt.Sprintf("| %s | %s |\n", host, status))
+			hosts := make([]string, 0, len(rec.HostStats))
+			for host := range rec.HostStats {
+				hosts = append(hosts, host)
+			}
+			sort.Strings(hosts)
+			for _, host := range hosts {
+				app(fmt.Sprintf("| %s | %s |\n", host, rec.HostStats[host]))
 			}
 			app("\n")
 		}

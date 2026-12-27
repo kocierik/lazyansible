@@ -2,12 +2,14 @@
 package runner
 
 import (
-	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,6 +28,7 @@ type RunFinishedMsg struct {
 	ExitCode int
 	Err      error
 	Duration time.Duration
+	Canceled bool // the user stopped the run
 }
 
 // HostStatusMsg is sent when a host status change is detected in output.
@@ -34,6 +37,18 @@ type HostStatusMsg struct {
 	Status core.TaskStatus
 	Task   string
 }
+
+// TaskMsg is sent when ansible starts a task.
+type TaskMsg struct{ Name string }
+
+// HostRecapMsg carries the authoritative per-host totals from PLAY RECAP.
+type HostRecapMsg struct {
+	Host   string
+	Counts core.HostCounts
+}
+
+// killGrace is how long a stopped run may clean up before it is killed.
+const killGrace = 5 * time.Second
 
 // StreamCmd returns a Bubble Tea command that spawns ansible-playbook and streams
 // output messages back through the tea.Program's Send channel.
@@ -47,30 +62,24 @@ func StreamCmd(ctx context.Context, opts core.RunOptions, sendFn func(tea.Msg)) 
 // BuildPlaybookCommand returns the full command string that would be executed
 // for the given RunOptions, suitable for display in the UI.
 func BuildPlaybookCommand(opts core.RunOptions) string {
-	args := buildPlaybookArgs(opts)
-	parts := make([]string, 0, len(args)+1)
-	parts = append(parts, "ansible-playbook")
-	for _, a := range args {
-		if strings.ContainsAny(a, " \t\"'") {
-			parts = append(parts, "'"+strings.ReplaceAll(a, "'", `'"'"'`)+"'")
-		} else {
-			parts = append(parts, a)
-		}
-	}
-	return strings.Join(parts, " ")
+	return shellJoin("ansible-playbook", buildPlaybookArgs(opts))
 }
 
 // BuildAdHocCommand returns the full ansible ad-hoc command string for display.
 func BuildAdHocCommand(opts core.AdHocOptions) string {
-	args := buildAdHocArgs(opts)
-	parts := make([]string, 0, len(args)+1)
-	parts = append(parts, "ansible")
+	return shellJoin("ansible", buildAdHocArgs(opts))
+}
+
+var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
+
+// shellJoin quotes args so the displayed command can be pasted into a shell.
+func shellJoin(binary string, args []string) string {
+	parts := []string{binary}
 	for _, a := range args {
-		if strings.ContainsAny(a, " \t\"'") {
-			parts = append(parts, "'"+strings.ReplaceAll(a, "'", `'"'"'`)+"'")
-		} else {
-			parts = append(parts, a)
+		if !shellSafe.MatchString(a) {
+			a = "'" + strings.ReplaceAll(a, "'", `'"'"'`) + "'"
 		}
+		parts = append(parts, a)
 	}
 	return strings.Join(parts, " ")
 }
@@ -125,51 +134,103 @@ func stream(ctx context.Context, binary string, args []string, extraEnv []string
 	if len(extraEnv) > 0 {
 		cmd.Env = append(os.Environ(), extraEnv...)
 	}
+	isolate(cmd)
+	cmd.WaitDelay = killGrace
 
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return RunFinishedMsg{ExitCode: -1, Err: fmt.Errorf("stdout pipe: %w", err)}
+	// One writer for both streams: os/exec then serialises them, so lines keep
+	// their order and may be of any length.
+	p := &parser{send: sendFn}
+	cmd.Stdout = p
+	cmd.Stderr = p
+
+	err := cmd.Run()
+	p.flush()
+
+	res := RunFinishedMsg{Duration: time.Since(start), Canceled: ctx.Err() != nil}
+	if res.Canceled && cmd.Process != nil {
+		killGroup(cmd)
 	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return RunFinishedMsg{ExitCode: -1, Err: fmt.Errorf("stderr pipe: %w", err)}
-	}
-
-	if err := cmd.Start(); err != nil {
-		return RunFinishedMsg{ExitCode: -1, Err: fmt.Errorf("start %s: %w", binary, err)}
-	}
-
-	done := make(chan struct{}, 2)
-	streamPipe := func(r io.Reader) {
-		scanner := bufio.NewScanner(r)
-		for scanner.Scan() {
-			text := scanner.Text()
-			line := classifyLine(text)
-			sendFn(LogMsg{Line: line})
-
-			if status, host, task, ok := parseHostStatus(text); ok {
-				sendFn(HostStatusMsg{Host: host, Status: status, Task: task})
-			}
-		}
-		done <- struct{}{}
-	}
-
-	go streamPipe(stdout)
-	go streamPipe(stderr)
-
-	<-done
-	<-done
-
-	elapsed := time.Since(start)
-	exitCode := 0
-	if err := cmd.Wait(); err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			return RunFinishedMsg{ExitCode: -1, Err: err, Duration: elapsed}
+	var exitErr *exec.ExitError
+	switch {
+	case errors.As(err, &exitErr):
+		res.ExitCode = exitErr.ExitCode()
+	case err != nil:
+		res.ExitCode = -1
+		if !res.Canceled {
+			res.Err = fmt.Errorf("%s: %w", binary, err)
 		}
 	}
-	return RunFinishedMsg{ExitCode: exitCode, Duration: elapsed}
+	return res
+}
+
+// parser is an io.Writer that turns raw ansible output into UI messages.
+type parser struct {
+	send func(tea.Msg)
+	buf  []byte
+	task string // current TASK header
+	host string // host that owns the current block of output
+}
+
+func (p *parser) Write(b []byte) (int, error) {
+	p.buf = append(p.buf, b...)
+	for {
+		i := bytes.IndexByte(p.buf, '\n')
+		if i < 0 {
+			return len(b), nil
+		}
+		p.line(string(p.buf[:i]))
+		p.buf = p.buf[i+1:]
+	}
+}
+
+func (p *parser) flush() {
+	if len(p.buf) > 0 {
+		p.line(string(p.buf))
+		p.buf = nil
+	}
+}
+
+var (
+	ansiSeq  = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+	taskLine = regexp.MustCompile(`^(?:TASK|RUNNING HANDLER) \[(.*)\] \**$`)
+	// "ok: [web1]", "fatal: [web1 -> localhost]: UNREACHABLE! => …"
+	hostLine = regexp.MustCompile(`^(ok|changed|failed|fatal|skipping): \[([^\]]+)\](: UNREACHABLE!)?`)
+	// "web1 | CHANGED | rc=0 >>", "web1 | UNREACHABLE! => {"
+	adhocLine = regexp.MustCompile(`^(\S+) \| (SUCCESS|CHANGED|FAILED|UNREACHABLE)\b`)
+	recapLine = regexp.MustCompile(`^(\S+)\s+: ok=(\d+)\s+changed=(\d+)\s+unreachable=(\d+)\s+failed=(\d+)(?:\s+skipped=(\d+))?`)
+)
+
+func (p *parser) line(text string) {
+	text = strings.TrimRight(ansiSeq.ReplaceAllString(text, ""), "\r")
+
+	if m := taskLine.FindStringSubmatch(text); m != nil {
+		p.task = m[1]
+		p.send(TaskMsg{Name: p.task})
+	}
+	status, host, isHost := parseHostStatus(text)
+	recap := recapLine.FindStringSubmatch(text)
+	switch {
+	case isHost:
+		p.host = host
+	case recap != nil:
+		p.host = recap[1]
+	case text == "", strings.HasPrefix(text, "["), strings.HasPrefix(text, "TASK ["), strings.HasPrefix(text, "PLAY "):
+		p.host = "" // a new block starts; its owner is not known
+	}
+
+	line := classifyLine(text)
+	line.Host = p.host
+	p.send(LogMsg{Line: line})
+
+	if isHost {
+		p.send(HostStatusMsg{Host: host, Status: status, Task: p.task})
+	}
+	if recap != nil {
+		n := func(i int) int { v, _ := strconv.Atoi(recap[i]); return v }
+		p.send(HostRecapMsg{Host: recap[1], Counts: core.HostCounts{
+			OK: n(2), Changed: n(3), Unreachable: n(4), Failed: n(5), Skipped: n(6),
+		}})
+	}
 }
 
 func buildPlaybookArgs(opts core.RunOptions) []string {
@@ -189,14 +250,18 @@ func buildPlaybookArgs(opts core.RunOptions) []string {
 	if opts.DiffMode {
 		args = append(args, "--diff")
 	}
-	for k, v := range opts.ExtraVars {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
+	return append(args, varsArgs(opts.ExtraVars, opts.VaultPasswordFile)...)
+}
+
+func varsArgs(extraVars []string, vaultFile string) []string {
+	var args []string
+	for _, v := range extraVars {
+		if v != "" {
+			args = append(args, "-e", v)
+		}
 	}
-	if opts.ExtraVarsRaw != "" {
-		args = append(args, "-e", opts.ExtraVarsRaw)
-	}
-	if opts.VaultPasswordFile != "" {
-		args = append(args, "--vault-password-file", opts.VaultPasswordFile)
+	if vaultFile != "" {
+		args = append(args, "--vault-password-file", vaultFile)
 	}
 	return args
 }
@@ -217,10 +282,7 @@ func buildAdHocArgs(opts core.AdHocOptions) []string {
 	if opts.Become {
 		args = append(args, "--become")
 	}
-	for k, v := range opts.ExtraVars {
-		args = append(args, "-e", fmt.Sprintf("%s=%s", k, v))
-	}
-	return args
+	return append(args, varsArgs(opts.ExtraVars, opts.VaultPasswordFile)...)
 }
 
 // classifyLine assigns a log level to a raw output line.
@@ -229,11 +291,20 @@ func classifyLine(text string) core.LogLine {
 	level := core.LogLevelInfo
 
 	switch {
+	case adhocLine.MatchString(text):
+		status, _, _ := parseHostStatus(text)
+		level = map[core.TaskStatus]core.LogLevel{
+			core.TaskStatusOK:          core.LogLevelOK,
+			core.TaskStatusChanged:     core.LogLevelChanged,
+			core.TaskStatusFailed:      core.LogLevelFailed,
+			core.TaskStatusUnreachable: core.LogLevelFailed,
+		}[status]
 	case strings.HasPrefix(lower, "ok:"):
 		level = core.LogLevelOK
 	case strings.HasPrefix(lower, "changed:"):
 		level = core.LogLevelChanged
-	case strings.HasPrefix(lower, "failed:"), strings.HasPrefix(lower, "fatal:"):
+	case strings.HasPrefix(lower, "failed:"), strings.HasPrefix(lower, "fatal:"),
+		strings.HasPrefix(lower, "[error]"), strings.HasPrefix(lower, "error!"):
 		level = core.LogLevelFailed
 	case strings.HasPrefix(lower, "warning:"), strings.Contains(lower, "[warning]"):
 		level = core.LogLevelWarning
@@ -258,35 +329,29 @@ func classifyLine(text string) core.LogLine {
 	}
 }
 
-// parseHostStatus extracts host/status from lines like:
-//
-//	ok: [hostname]
-//	changed: [hostname]
-//	failed: [hostname]
-func parseHostStatus(text string) (status core.TaskStatus, host string, task string, ok bool) {
-	lower := strings.ToLower(strings.TrimSpace(text))
-
-	var s core.TaskStatus
-	switch {
-	case strings.HasPrefix(lower, "ok:"):
-		s = core.TaskStatusOK
-	case strings.HasPrefix(lower, "changed:"):
-		s = core.TaskStatusChanged
-	case strings.HasPrefix(lower, "failed:"), strings.HasPrefix(lower, "fatal:"):
-		s = core.TaskStatusFailed
-	case strings.HasPrefix(lower, "skipping:"):
-		s = core.TaskStatusSkipped
-	case strings.Contains(lower, "unreachable"):
-		s = core.TaskStatusUnreachable
-	default:
-		return 0, "", "", false
+// parseHostStatus extracts host/status from playbook lines such as
+// "changed: [host]" and ad-hoc lines such as "host | CHANGED | rc=0 >>".
+func parseHostStatus(text string) (status core.TaskStatus, host string, ok bool) {
+	if m := hostLine.FindStringSubmatch(text); m != nil {
+		host, _, _ = strings.Cut(m[2], " -> ") // drop the delegate
+		if m[3] != "" {
+			return core.TaskStatusUnreachable, host, true
+		}
+		return map[string]core.TaskStatus{
+			"ok":       core.TaskStatusOK,
+			"changed":  core.TaskStatusChanged,
+			"failed":   core.TaskStatusFailed,
+			"fatal":    core.TaskStatusFailed,
+			"skipping": core.TaskStatusSkipped,
+		}[m[1]], host, true
 	}
-
-	start := strings.Index(text, "[")
-	end := strings.Index(text, "]")
-	if start == -1 || end == -1 || end <= start {
-		return 0, "", "", false
+	if m := adhocLine.FindStringSubmatch(text); m != nil {
+		return map[string]core.TaskStatus{
+			"SUCCESS":     core.TaskStatusOK,
+			"CHANGED":     core.TaskStatusChanged,
+			"FAILED":      core.TaskStatusFailed,
+			"UNREACHABLE": core.TaskStatusUnreachable,
+		}[m[2]], m[1], true
 	}
-	hostName := text[start+1 : end]
-	return s, hostName, "", true
+	return 0, "", false
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -21,8 +22,8 @@ type DoneMsg struct {
 // Open suspends the TUI, launches the preferred editor on path, and sends
 // DoneMsg when it returns.
 func Open(path string) tea.Cmd {
-	editorBin := findEditor()
-	cmd := exec.Command(editorBin, path)
+	args := append(strings.Fields(findEditor()), path) // $EDITOR may hold flags: "code --wait"
+	cmd := exec.Command(args[0], args[1:]...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -88,7 +89,7 @@ func FindOrCreate(baseDir, subdir, entityName string) (string, error) {
 // Priority: $VISUAL → $EDITOR → nano → vim → vi.
 func findEditor() string {
 	for _, env := range []string{"VISUAL", "EDITOR"} {
-		if v := os.Getenv(env); v != "" {
+		if v := strings.TrimSpace(os.Getenv(env)); v != "" {
 			return v
 		}
 	}

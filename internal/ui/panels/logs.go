@@ -64,6 +64,8 @@ type LogsPanel struct {
 	autoScroll bool
 	showTime   bool      // toggle with T
 	filter     LogFilter // f cycles through filters
+	host       string    // show only this host's lines
+	wrap       bool      // w toggles wrapping of long lines
 
 	// Search state (/ to open, Esc to close)
 	searchActive  bool
@@ -73,29 +75,77 @@ type LogsPanel struct {
 }
 
 func NewLogsPanel(width, height int) *LogsPanel {
-	return &LogsPanel{width: width, height: height, autoScroll: true}
+	return &LogsPanel{width: width, height: height, autoScroll: true, wrap: true}
 }
 
 func (p *LogsPanel) SetSize(w, h int)  { p.width = w; p.height = h }
 func (p *LogsPanel) SetFocused(f bool) { p.focused = f }
 
 func (p *LogsPanel) AddLine(line core.LogLine) {
+	line.Text = strings.ReplaceAll(line.Text, "\t", "    ")
 	p.lines = append(p.lines, line)
-	if len(p.lines) > maxLogLines {
+	trimmed := len(p.lines) > maxLogLines
+	if trimmed {
 		p.lines = p.lines[len(p.lines)-maxLogLines:]
 	}
+	shown := p.shows(line)
 	if p.autoScroll {
 		p.offset = 0
+	} else if shown {
+		p.offset = min(p.offset+1, p.maxOffset()) // keep the text being read in place
+	}
+	// Match positions are line indices, so they follow the buffer.
+	switch {
+	case p.searchQuery == "":
+	case trimmed:
+		p.rebuildMatches()
+	case shown && p.matchesQuery(line):
+		p.searchMatches = append(p.searchMatches, len(p.filteredLines())-1)
 	}
 }
 
+// Clear empties the log and resets everything that hides lines.
 func (p *LogsPanel) Clear() {
 	p.lines = nil
 	p.offset = 0
+	p.autoScroll = true
+	p.host = ""
+	p.filter = LogFilterAll
+	p.clearSearch()
+}
+
+func (p *LogsPanel) clearSearch() {
 	p.searchMatches = nil
+	p.matchCursor = 0
 	p.searchQuery = ""
 	p.searchActive = false
 }
+
+// SetHost restricts the log to one host; "" shows every host.
+func (p *LogsPanel) SetHost(host string) {
+	p.host = host
+	p.filterChanged()
+}
+
+// Host returns the host the log is restricted to.
+func (p *LogsPanel) Host() string { return p.host }
+
+// filterChanged re-anchors scroll and search after the visible set changed.
+func (p *LogsPanel) filterChanged() {
+	p.offset = 0
+	p.autoScroll = true
+	p.rebuildMatches()
+}
+
+func (p *LogsPanel) shows(l core.LogLine) bool {
+	return p.filter.Matches(l.Level) && (p.host == "" || l.Host == p.host)
+}
+
+func (p *LogsPanel) matchesQuery(l core.LogLine) bool {
+	return strings.Contains(strings.ToLower(l.Text), strings.ToLower(p.searchQuery))
+}
+
+func (p *LogsPanel) maxOffset() int { return max(0, len(p.filteredLines())-p.visibleLines()) }
 
 // Lines returns a copy of the raw log lines for export.
 func (p *LogsPanel) Lines() []core.LogLine { return append([]core.LogLine(nil), p.lines...) }
@@ -103,18 +153,15 @@ func (p *LogsPanel) Lines() []core.LogLine { return append([]core.LogLine(nil), 
 // SearchActive reports whether the search bar is open.
 func (p *LogsPanel) SearchActive() bool { return p.searchActive }
 
-// SearchQuery returns the current search string.
-func (p *LogsPanel) SearchQuery() string { return p.searchQuery }
-
 // filteredLines returns only the lines that pass the current level filter.
 // Returns the slice directly (no copy) when filter is All.
 func (p *LogsPanel) filteredLines() []core.LogLine {
-	if p.filter == LogFilterAll {
+	if p.filter == LogFilterAll && p.host == "" {
 		return p.lines
 	}
 	out := make([]core.LogLine, 0, len(p.lines)/4)
 	for _, l := range p.lines {
-		if p.filter.Matches(l.Level) {
+		if p.shows(l) {
 			out = append(out, l)
 		}
 	}
@@ -123,13 +170,13 @@ func (p *LogsPanel) filteredLines() []core.LogLine {
 
 // rebuildMatches recomputes searchMatches for the current query against filtered lines.
 func (p *LogsPanel) rebuildMatches() {
-	p.searchMatches = p.searchMatches[:0]
+	p.searchMatches = nil
+	p.matchCursor = 0
 	if p.searchQuery == "" {
 		return
 	}
-	q := strings.ToLower(p.searchQuery)
 	for i, l := range p.filteredLines() {
-		if strings.Contains(strings.ToLower(l.Text), q) {
+		if p.matchesQuery(l) {
 			p.searchMatches = append(p.searchMatches, i)
 		}
 	}
@@ -141,31 +188,14 @@ func (p *LogsPanel) jumpToMatch() {
 		return
 	}
 	idx := p.searchMatches[p.matchCursor]
-	contentH := p.visibleLines()
-	total := len(p.filteredLines())
-	// offset is "lines from bottom". idx 0 = first line, idx total-1 = last.
-	// We want idx to be the last visible line → offset = total-1-idx
-	want := total - 1 - idx
-	if want < 0 {
-		want = 0
-	}
-	maxOff := total - contentH
-	if maxOff < 0 {
-		maxOff = 0
-	}
-	if want > maxOff {
-		want = maxOff
-	}
-	p.offset = want
+	// offset is "lines from bottom": aim the match at the middle of the panel.
+	want := len(p.filteredLines()) - 1 - idx - p.visibleLines()/2
+	p.offset = max(0, min(want, p.maxOffset()))
 	p.autoScroll = false
 }
 
 func (p *LogsPanel) visibleLines() int {
-	h := p.height - 3 // title row + content + 1 blank line at bottom
-	if h < 1 {
-		h = 1
-	}
-	return h
+	return max(1, p.height-1) // title row
 }
 
 func (p *LogsPanel) Update(msg tea.Msg) tea.Cmd {
@@ -180,123 +210,71 @@ func (p *LogsPanel) Update(msg tea.Msg) tea.Cmd {
 	// ── Search mode input ─────────────────────────────────────────────────
 	if p.searchActive {
 		switch key.String() {
-		case "esc":
-			// First Esc: close the input bar but keep the current matches.
-			// If there is no query at all, fully clear everything.
+		case "esc", "enter":
+			// Close the input but keep the query and its matches.
 			p.searchActive = false
-			if p.searchQuery == "" {
-				p.searchMatches = nil
-			}
 		case "ctrl+c":
-			// Hard cancel: close and wipe query.
-			p.searchActive = false
-			p.searchQuery = ""
-			p.searchMatches = nil
-		case "enter":
-			// Confirm: close the input bar, keep query + matches visible.
-			p.searchActive = false
-		case "backspace", "ctrl+h":
-			if len(p.searchQuery) > 0 {
-				runes := []rune(p.searchQuery)
-				p.searchQuery = string(runes[:len(runes)-1])
-				p.rebuildMatches()
-				// Live scroll to best match while typing.
-				if len(p.searchMatches) > 0 {
-					p.matchCursor = len(p.searchMatches) - 1
-					p.jumpToMatch()
-				}
-			}
+			p.clearSearch()
 		default:
-			if key.Type == tea.KeyRunes {
-				p.searchQuery += key.String()
+			if q := editQuery(p.searchQuery, key); q != p.searchQuery {
+				p.searchQuery = q
 				p.rebuildMatches()
-				// Live scroll to best (newest) match as each character is typed.
-				if len(p.searchMatches) > 0 {
-					p.matchCursor = len(p.searchMatches) - 1
-					p.jumpToMatch()
-				}
+				// Live scroll to the newest match while typing.
+				p.matchCursor = max(0, len(p.searchMatches)-1)
+				p.jumpToMatch()
 			}
 		}
 		return nil
 	}
 
-	contentH := p.visibleLines()
-	filtered := p.filteredLines()
+	half := max(1, p.visibleLines()/2)
 	switch key.String() {
 	case "/":
 		p.searchActive = true
 	case "esc":
 		if p.searchQuery != "" {
-			p.searchQuery = ""
-			p.searchMatches = nil
+			p.clearSearch()
+		} else if p.host != "" {
+			p.SetHost("")
 		}
 	case "n":
-		if len(p.searchMatches) > 0 {
-			if p.matchCursor > 0 {
-				p.matchCursor--
-			} else {
-				p.matchCursor = len(p.searchMatches) - 1
-			}
+		if n := len(p.searchMatches); n > 0 {
+			p.matchCursor = (p.matchCursor - 1 + n) % n
 			p.jumpToMatch()
 		}
 	case "N":
-		if len(p.searchMatches) > 0 {
-			if p.matchCursor < len(p.searchMatches)-1 {
-				p.matchCursor++
-			} else {
-				p.matchCursor = 0
-			}
+		if n := len(p.searchMatches); n > 0 {
+			p.matchCursor = (p.matchCursor + 1) % n
 			p.jumpToMatch()
 		}
 	case "j", "down":
-		if p.offset > 0 {
-			p.offset--
-			p.autoScroll = (p.offset == 0)
-		}
+		p.scroll(-1)
 	case "k", "up":
-		maxOff := len(filtered) - contentH
-		if maxOff < 0 {
-			maxOff = 0
-		}
-		if p.offset < maxOff {
-			p.offset++
-			p.autoScroll = false
-		}
+		p.scroll(1)
+	case "ctrl+d", "pgdown":
+		p.scroll(-half)
+	case "ctrl+u", "pgup":
+		p.scroll(half)
 	case "G", "end":
-		p.offset = 0
-		p.autoScroll = true
+		p.scroll(-p.offset)
 	case "g", "home":
-		maxOff := len(filtered) - contentH
-		if maxOff < 0 {
-			maxOff = 0
-		}
-		p.offset = maxOff
-		p.autoScroll = false
-	case "ctrl+d":
-		p.offset -= contentH / 2
-		if p.offset < 0 {
-			p.offset = 0
-			p.autoScroll = true
-		}
-	case "ctrl+u":
-		maxOff := len(filtered) - contentH
-		if maxOff < 0 {
-			maxOff = 0
-		}
-		p.offset += contentH / 2
-		if p.offset > maxOff {
-			p.offset = maxOff
-		}
-		p.autoScroll = false
+		p.scroll(p.maxOffset())
 	case "T":
 		p.showTime = !p.showTime
+	case "w":
+		p.wrap = !p.wrap
 	case "f":
 		p.filter = (p.filter + 1) % logFilterCount
-		p.offset = 0
-		p.autoScroll = true
-		p.searchMatches = nil
+		p.filterChanged()
 	}
 	return nil
+}
+
+// scroll moves the view up (positive) or down. Reaching the bottom resumes
+// following the output.
+func (p *LogsPanel) scroll(by int) {
+	p.offset = max(0, min(p.offset+by, p.maxOffset()))
+	p.autoScroll = p.offset == 0
 }
 
 func (p *LogsPanel) View() string {
@@ -306,14 +284,14 @@ func (p *LogsPanel) View() string {
 	allTotal := len(p.lines)
 
 	// ── Title bar — doubles as the search input when active ───────────────
-	title := p.renderTitle(total, allTotal, contentH)
+	title := p.renderTitle(total, allTotal)
 
 	if allTotal == 0 {
-		empty := mutedText("No output yet.  Select a playbook → [r] to run,  or [!] for ad-hoc.")
+		empty := mutedText(truncate("No output yet. Press r on a playbook to run it, ! for ad-hoc, : for all commands.", p.width))
 		return title + "\n" + empty
 	}
 	if total == 0 {
-		empty := mutedText(fmt.Sprintf("No %s lines.  Press [f] to change filter.", p.filter.Label()))
+		empty := mutedText(truncate("No lines match. Press f to change the level filter, esc to show all hosts.", p.width))
 		return title + "\n" + empty
 	}
 
@@ -327,55 +305,30 @@ func (p *LogsPanel) View() string {
 		currentMatchIdx = p.searchMatches[p.matchCursor]
 	}
 
-	// ── Visible window into filtered lines ────────────────────────────────
-	end := total - p.offset
-	if end < 0 {
-		end = 0
-	}
-	start := end - contentH
-	if start < 0 {
-		start = 0
-	}
-
-	var sb strings.Builder
-	sb.WriteString(title)
-
-	written := 0
-	for i := start; i < end && written < contentH; i++ {
-		line := visible[i]
-		line.Text = strings.ReplaceAll(line.Text, "\r", "")
-		rendered := renderLogLine(line, p.width, p.showTime)
-
-		// renderLogLine may return multiple visual lines (e.g. wrapped command).
-		// Split and emit each sub-line individually, respecting the height budget.
-		subLines := strings.Split(rendered, "\n")
-		for _, sl := range subLines {
-			if written >= contentH {
-				break
+	// ── Fill the window from the bottom up: a line may take several rows ──
+	end := max(min(total-p.offset, total), min(contentH, total))
+	var rows []string
+	for i := end - 1; i >= 0 && len(rows) < contentH; i-- {
+		sub := strings.Split(renderLogLine(visible[i], p.width, p.showTime, p.wrap), "\n")
+		if p.searchQuery != "" && matchSet[i] {
+			hl := lipgloss.NewStyle().Background(lipgloss.Color("#1E1B4B"))
+			if i == currentMatchIdx {
+				hl = lipgloss.NewStyle().Bold(true).
+					Background(lipgloss.Color("#7C3AED")).Foreground(lipgloss.Color("#FFFFFF"))
 			}
-			if p.searchQuery != "" && matchSet[i] {
-				if i == currentMatchIdx {
-					sl = lipgloss.NewStyle().
-						Background(lipgloss.Color("#7C3AED")).
-						Foreground(lipgloss.Color("#FFFFFF")).
-						Bold(true).
-						Render(sl)
-				} else {
-					sl = lipgloss.NewStyle().
-						Background(lipgloss.Color("#1E1B4B")).
-						Render(sl)
-				}
+			for j := range sub {
+				sub[j] = hl.Render(stripAnsiLogs(sub[j]))
 			}
-			sb.WriteByte('\n')
-			sb.WriteString(sl)
-			written++
 		}
+		rows = append(sub, rows...)
 	}
-
-	return sb.String()
+	if extra := len(rows) - contentH; extra > 0 {
+		rows = rows[extra:]
+	}
+	return title + "\n" + strings.Join(rows, "\n")
 }
 
-func (p *LogsPanel) renderTitle(filteredTotal, allTotal, contentH int) string {
+func (p *LogsPanel) renderTitle(filteredTotal, allTotal int) string {
 	total := filteredTotal
 	// ── Right side: scroll position + flags ──────────────────────────────
 	var right string
@@ -396,6 +349,9 @@ func (p *LogsPanel) renderTitle(filteredTotal, allTotal, contentH int) string {
 			Render(fmt.Sprintf("%s %d/%d (%d%%)", scrollIcon, pos, total, pct))
 		if p.showTime {
 			right += lipgloss.NewStyle().Foreground(lipgloss.Color("#7C3AED")).Render(" [T]")
+		}
+		if p.host != "" {
+			right += okLogStyle.Render(" [host:" + p.host + "]")
 		}
 		// Filter badge.
 		if p.filter != LogFilterAll {
@@ -454,124 +410,52 @@ func (p *LogsPanel) renderTitle(filteredTotal, allTotal, contentH int) string {
 	}
 
 	// ── Separator fills the gap between left and right ────────────────────
-	sepLen := p.width - lipgloss.Width(left) - lipgloss.Width(right) - 2
-	if sepLen < 0 {
-		sepLen = 0
-	}
+	sepLen := max(0, p.width-lipgloss.Width(left)-lipgloss.Width(right))
 	sep := lipgloss.NewStyle().Foreground(lipgloss.Color("#1F2937")).Render(strings.Repeat("─", sepLen))
-	return left + sep + right
+	return lipgloss.NewStyle().MaxWidth(p.width).Render(left + sep + right)
 }
 
 // ─── Line rendering ───────────────────────────────────────────────────────────
 
-func renderLogLine(line core.LogLine, maxW int, showTime bool) string {
-	text := line.Text
-	trimmed := strings.TrimSpace(text)
-
-	// ── Ansible separator lines: "TASK [foo] ****..." ─────────────────────
-	if isAnsibleHeader(trimmed) {
+// renderLogLine styles one log line. The result spans several rows when the
+// line is wrapped; continuation rows are indented.
+func renderLogLine(line core.LogLine, maxW int, showTime, wrap bool) string {
+	if trimmed := strings.TrimSpace(line.Text); isAnsibleHeader(trimmed) {
 		return renderHeaderLine(trimmed, maxW)
 	}
 
-	// ── Timestamp prefix ──────────────────────────────────────────────────
 	prefix := ""
 	if showTime {
-		ts := line.Timestamp.Format("15:04:05")
-		prefix = lipgloss.NewStyle().Foreground(lipgloss.Color("#374151")).Render(ts + " ")
+		prefix = line.Timestamp.Format("15:04:05") + " "
 	}
-	prefixW := lipgloss.Width(prefix)
-
-	// ── Command lines: wrap across multiple visual lines ──────────────────
-	if line.Level == core.LogLevelCommand {
-		return wrapCommandLine(text, prefix, prefixW, maxW)
+	avail := max(8, maxW-len(prefix))
+	if !wrap && line.Level != core.LogLevelCommand {
+		return dimSepStyle.Render(prefix) + applyLogStyle(truncate(line.Text, avail), line.Level)
 	}
 
-	// ── Truncate to visible width ─────────────────────────────────────────
-	avail := maxW - prefixW
-	if avail < 4 {
-		avail = 4
-	}
-	runes := []rune(text)
-	if len(runes) > avail {
-		text = string(runes[:avail-1]) + "…"
-	}
-
-	styled := applyLogStyle(text, line.Level)
-	result := prefix + styled
-	// Final visual-width guard: strip ANSI and re-check against maxW.
-	if lipgloss.Width(result) > maxW {
-		runes := []rune(stripAnsiLogs(result))
-		if len(runes) > maxW-1 {
-			result = applyLogStyle(string([]rune(text)[:max2(0, maxW-prefixW-1)])+"…", line.Level)
-			result = prefix + result
+	const indent = "  "
+	var rows []string
+	rest := []rune(line.Text)
+	for len(rest) > avail {
+		cut := avail
+		for i := avail; i > avail/2; i-- { // prefer a word boundary
+			if rest[i] == ' ' {
+				cut = i
+				break
+			}
 		}
+		rows = append(rows, string(rest[:cut]))
+		rest = append([]rune(indent), []rune(strings.TrimLeft(string(rest[cut:]), " "))...)
 	}
-	return result
-}
-
-// wrapCommandLine wraps a long command string across multiple visual lines,
-// breaking only at word boundaries (spaces). The first line gets the optional
-// timestamp prefix; continuation lines are indented by 2 spaces.
-func wrapCommandLine(text, prefix string, prefixW, maxW int) string {
-	const contIndent = "  "
-	contIndentW := len([]rune(contIndent))
-
-	avail := maxW - prefixW
-	if avail < 8 {
-		avail = 8
-	}
-	contAvail := maxW - contIndentW
-	if contAvail < 8 {
-		contAvail = 8
-	}
-
-	// Split the command into words and re-assemble with word-wrap.
-	words := strings.Fields(text)
-	if len(words) == 0 {
-		return prefix + commandStyle.Render(text)
-	}
-
-	var sb strings.Builder
-	lineRunes := 0
-	lineWords := []string{}
-	first := true
-
-	flush := func() {
-		chunk := strings.Join(lineWords, " ")
-		if first {
-			sb.WriteString(prefix + commandStyle.Render(chunk))
-			first = false
-		} else {
-			sb.WriteByte('\n')
-			sb.WriteString(commandStyle.Render(contIndent + chunk))
+	rows = append(rows, string(rest))
+	for i, r := range rows {
+		lead := dimSepStyle.Render(prefix)
+		if i > 0 {
+			lead = strings.Repeat(" ", len(prefix))
 		}
-		lineWords = lineWords[:0]
-		lineRunes = 0
+		rows[i] = lead + applyLogStyle(r, line.Level)
 	}
-
-	for _, w := range words {
-		wLen := len([]rune(w))
-		capacity := avail
-		if !first {
-			capacity = contAvail
-		}
-		sep := 0
-		if len(lineWords) > 0 {
-			sep = 1 // space between words
-		}
-		if lineRunes+sep+wLen > capacity && len(lineWords) > 0 {
-			flush()
-		}
-		if len(lineWords) > 0 {
-			lineRunes++ // space
-		}
-		lineWords = append(lineWords, w)
-		lineRunes += wLen
-	}
-	if len(lineWords) > 0 {
-		flush()
-	}
-	return sb.String()
+	return strings.Join(rows, "\n")
 }
 
 func stripAnsiLogs(s string) string {
@@ -593,18 +477,12 @@ func stripAnsiLogs(s string) string {
 	return out.String()
 }
 
-func max2(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 // isAnsibleHeader detects "TASK [...]  ****" / "PLAY [...]  ****" / "PLAY RECAP" lines.
 func isAnsibleHeader(s string) bool {
 	if (strings.HasPrefix(s, "TASK [") ||
 		strings.HasPrefix(s, "PLAY [") ||
 		strings.HasPrefix(s, "PLAY RECAP") ||
+		strings.HasPrefix(s, "RUNNING HANDLER [") ||
 		strings.HasPrefix(s, "TASKS RECAP")) &&
 		strings.HasSuffix(strings.TrimSpace(s), "*") {
 		return true
@@ -649,7 +527,7 @@ func renderHeaderLine(s string, maxW int) string {
 		return recapHeaderStyle.Render(prefix + label + fill)
 	case strings.HasPrefix(label, "PLAY"):
 		return playHeaderStyle.Render(prefix + label + fill)
-	case strings.HasPrefix(label, "TASK"):
+	case strings.HasPrefix(label, "TASK"), strings.HasPrefix(label, "RUNNING HANDLER"):
 		return taskHeaderStyle.Render(prefix + label + fill)
 	default:
 		return dimSepStyle.Render(prefix + label + fill)

@@ -30,7 +30,13 @@ func IsEncrypted(path string) bool {
 func FindEncryptedFiles(root string) []string {
 	var found []string
 	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if n := d.Name(); path != root && (n == ".git" || n == "node_modules" || n == "vendor" || n == ".venv") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		ext := strings.ToLower(filepath.Ext(path))

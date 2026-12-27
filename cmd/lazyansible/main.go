@@ -4,7 +4,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -23,7 +25,7 @@ func main() {
 	flag.Parse()
 
 	if *versionFlag {
-		fmt.Println("lazyansible v1.0.4")
+		fmt.Println("lazyansible " + ui.Version())
 		os.Exit(0)
 	}
 
@@ -76,6 +78,7 @@ func main() {
 
 	app := ui.New(cfg)
 	app.SetNotifyOnFinish(userCfg.NotifyOnFinish)
+	app.SetDefaults(userCfg.DefaultCheckMode, userCfg.DefaultDiffMode)
 
 	opts := []tea.ProgramOption{tea.WithAltScreen()}
 	if !noMouse {
@@ -85,7 +88,14 @@ func main() {
 	p := tea.NewProgram(app, opts...)
 	app.SetProgram(p)
 
-	if _, err := p.Run(); err != nil {
+	// The run has its own session, so a closed terminal must be passed on.
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	go func() { <-hup; p.Kill() }()
+
+	_, err = p.Run()
+	app.Shutdown()
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "lazyansible error: %v\n", err)
 		os.Exit(1)
 	}

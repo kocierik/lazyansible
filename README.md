@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/version-1.0.4-7C3AED?style=flat-square" alt="version">
-  <img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?style=flat-square&logo=go" alt="go version">
+  <img src="https://img.shields.io/badge/Go-1.24%2B-00ADD8?style=flat-square&logo=go" alt="go version">
   <img src="https://img.shields.io/badge/license-MIT-22C55E?style=flat-square" alt="license">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20macOS-06B6D4?style=flat-square" alt="platform">
 </p>
@@ -29,9 +29,12 @@ Running Ansible from the CLI is powerful but low-visibility: you get a wall of t
 ## Features
 
 - **Inventory Explorer** — browse INI, YAML, and JSON inventories as a collapsible tree; set host/group limits with a single keypress
+- **Command Palette** — press `:` and type to find any command, no need to remember the keys
+- **Variable Browser** — see the effective variables of a host or group and where each value comes from
+- **Safe Run Control** — stop a run cleanly; quitting mid-run, retries and role runs ask first
 - **Playbook Runner** — discover and run playbooks with `--check`, `--diff`, tags, extra-vars and limit; see the exact command echoed in the log panel
-- **Live Log Streaming** — colorised output with TASK/PLAY section headers, scroll, search, and level filter (failed / changed / ok)
-- **Per-host Status** — real-time ok / changed / failed / unreachable counters for every host
+- **Live Log Streaming** — colorised output with TASK/PLAY section headers, wrapping, search, level filter and per-host filter
+- **Per-host Status** — real-time counters for every host, reconciled with the PLAY RECAP
 - **Ansible Vault** — auto-detects encrypted files; set the password once and it's used for every run
 - **Ad-hoc Commands** — run any Ansible module against any host or group, with optional `--become`
 - **Run History** — every run is persisted; browse and re-run any past execution
@@ -95,7 +98,7 @@ sudo mv lazyansible /usr/local/bin/
 - `ansible-lint` *(optional — for lint integration)*
 - `ansible-galaxy` *(optional — for Galaxy browser)*
 - `notify-send` on Linux or `terminal-notifier` on macOS *(optional — for desktop notifications)*
-- Go 1.22+ *(only required for building from source)*
+- Go 1.24+ *(only required for building from source)*
 
 ---
 
@@ -158,68 +161,79 @@ CLI flags always override config file values.
 
 ## Keyboard Reference
 
+Press `?` in the app for this list, or `:` to search and run any command.
+
 ### Navigation
 
 | Key | Action |
 |---|---|
+| `:` | Command palette |
 | `tab` / `shift+tab` | Cycle focus between panels |
 | `1` `2` `3` `4` | Jump directly to Inventory / Playbooks / Status / Logs |
-| `j` / `k` | Move cursor down / up |
-| `g` / `G` | Jump to top / bottom |
-| `?` | Toggle help overlay |
-| `q` / `ctrl+c` | Quit (cancels active run) |
+| `j` / `k`, `g` / `G` | Move down / up, jump to top / bottom |
+| `esc` | Clear the panel's filter, then the run limit |
+| mouse | Click to focus and select, wheel to scroll |
+| `?` | Help |
+| `q` / `ctrl+c` | Quit (asks first during a run) |
 
 ### Inventory panel
 
 | Key | Action |
 |---|---|
-| `enter` / `space` | Expand / collapse group |
-| `enter` on host or group | Set as run limit |
+| `enter` | Set host or group as run limit; again to clear it |
+| `space` | On a group: fold / unfold. On a host: add to / remove from the run limit |
+| `/` | Filter hosts and groups |
+| `v` | Effective variables and their source |
 | `E` | Open `host_vars` / `group_vars` file in `$EDITOR` (creates if missing) |
-| `!` | Ad-hoc command runner for selected host / group |
 
 ### Playbooks panel
 
 | Key | Action |
 |---|---|
 | `r` / `enter` | Run selected playbook |
-| `c` | Toggle `--check` mode |
-| `d` | Toggle `--diff` mode |
-| `t` | Tags browser (multi-select with filter) |
-| `V` | Set `--extra-vars` |
-| `L` | Run `ansible-lint` on selected playbook |
+| `/` | Filter playbooks |
+| `c` / `d` | Toggle `--check` / `--diff` |
+| `t` | Tags browser (multi-select, `/` to filter) |
+| `e` | Set `--extra-vars` |
 | `space` | View playbook YAML source with syntax highlighting |
 | `E` | Open selected playbook in `$EDITOR` |
-| `!` | Ad-hoc command runner |
+
+### Status panel
+
+| Key | Action |
+|---|---|
+| `enter` | Show only this host's lines in the logs (`esc` in the logs shows all) |
 
 ### Logs panel
 
 | Key | Action |
 |---|---|
-| `j` / `k` | Scroll down / up one line |
-| `ctrl+d` / `ctrl+u` | Half-page scroll |
-| `G` | Jump to bottom (resume auto-scroll) |
-| `Z` | Toggle fullscreen logs |
-| `/` | Open inline search bar |
-| `n` / `N` | Jump to next / previous search match |
-| `f` | Cycle log level filter: all → failed → changed → ok → warning |
+| `j` / `k`, `ctrl+d` / `ctrl+u` | Scroll by line / half page |
+| `G` | Jump to bottom and follow the output |
+| `/`, then `n` / `N` | Search, then jump to older / newer match |
+| `f` | Cycle level filter: all → failed → changed → ok → warning |
+| `w` | Toggle wrapping of long lines |
 | `T` | Toggle timestamps |
-| `ctrl+l` | Clear logs |
 
-### Global overlays
+### Anywhere
 
 | Key | Action |
 |---|---|
-| `ctrl+V` | Ansible Vault password prompt |
-| `H` | Run history browser (browse and re-run past executions) |
-| `R` | Retry failed hosts from last run |
-| `O` | Role browser (inspect and run roles) |
-| `N` | Switch environment / inventory file at runtime |
-| `P` | SSH profile manager |
-| `A` | Ansible Galaxy browser (list and install roles / collections) |
+| `S` | Stop the current run |
+| `R` | Run again on the hosts that failed |
+| `!` | Ad-hoc command (on the selected host / group) |
+| `L` | Run `ansible-lint` on the selected playbook |
+| `H` | Run history (browse and re-run) |
 | `F` | Run profiles — save or load named run configurations |
-| `I` | Live-reload inventory and playbooks |
-| `X` | Export run summary as a Markdown file |
+| `V` | Ansible Vault password |
+| `N` | Switch inventory file or directory |
+| `I` | Reload inventory and playbooks |
+| `O` | Role browser (inspect and run roles) |
+| `P` | SSH profiles (applying the active one again turns it off) |
+| `A` | Ansible Galaxy browser |
+| `Z` | Fullscreen logs |
+| `X` | Export the last run as Markdown |
+| `ctrl+l` | Clear logs |
 
 ---
 
@@ -257,6 +271,8 @@ internal/
     galaxy_overlay.go     Ansible Galaxy browser
     runprofiles_overlay.go Run profile save/load
     playbookviewer_overlay.go YAML source viewer
+    vars_overlay.go       Effective variables of a host or group
+    keys.go               Shortcut table, command palette and help screen
     export.go             Markdown run-report exporter
     panels/
       inventory.go        Inventory tree panel

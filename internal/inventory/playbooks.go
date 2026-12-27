@@ -2,6 +2,7 @@
 package inventory
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,9 @@ func DiscoverPlaybooks(dir string) ([]*core.Playbook, error) {
 		}
 		if d.IsDir() {
 			name := d.Name()
+			if path == dir {
+				return nil // the user chose this directory, whatever its name
+			}
 			if strings.HasPrefix(name, ".") ||
 				name == "roles" || name == "collections" || name == "files" ||
 				name == "templates" || name == "vars" || name == "defaults" ||
@@ -43,6 +47,16 @@ func DiscoverPlaybooks(dir string) ([]*core.Playbook, error) {
 		return nil
 	})
 
+	// Playbooks that share a file name are told apart by their relative path.
+	count := map[string]int{}
+	for _, pb := range playbooks {
+		count[pb.Name]++
+	}
+	for _, pb := range playbooks {
+		if rel, relErr := filepath.Rel(dir, pb.Path); relErr == nil && count[pb.Name] > 1 {
+			pb.Name = strings.TrimSuffix(rel, filepath.Ext(rel))
+		}
+	}
 	return playbooks, err
 }
 
@@ -78,14 +92,20 @@ func looksLikePlaybook(path string) (*core.Playbook, bool) {
 		if !ok {
 			continue
 		}
-		if _, hasHosts := m["hosts"]; hasHosts {
+		switch h := m["hosts"].(type) {
+		case string:
 			isPlaybook = true
-			if h, ok := m["hosts"].(string); ok {
-				pb.Hosts = pbAppendUnique(pb.Hosts, h)
+			pb.Hosts = appendUnique(pb.Hosts, h)
+		case []interface{}:
+			isPlaybook = true
+			for _, v := range h {
+				pb.Hosts = appendUnique(pb.Hosts, fmt.Sprint(v))
 			}
 		}
-		if _, hasImport := m["import_playbook"]; hasImport {
-			isPlaybook = true
+		for _, key := range []string{"import_playbook", "ansible.builtin.import_playbook"} {
+			if _, ok := m[key]; ok {
+				isPlaybook = true
+			}
 		}
 		// Collect all tags recursively.
 		collectTags(m, tagSet)
@@ -126,8 +146,10 @@ func collectTags(node interface{}, tagSet map[string]bool) {
 func addTags(tags interface{}, tagSet map[string]bool) {
 	switch t := tags.(type) {
 	case string:
-		if t != "" {
-			tagSet[t] = true
+		for _, tag := range strings.Split(t, ",") {
+			if tag = strings.TrimSpace(tag); tag != "" {
+				tagSet[tag] = true
+			}
 		}
 	case []interface{}:
 		for _, item := range t {
@@ -136,15 +158,6 @@ func addTags(tags interface{}, tagSet map[string]bool) {
 			}
 		}
 	}
-}
-
-func pbAppendUnique(slice []string, s string) []string {
-	for _, v := range slice {
-		if v == s {
-			return slice
-		}
-	}
-	return append(slice, s)
 }
 
 func displayName(path string) string {

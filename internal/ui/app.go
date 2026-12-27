@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -25,7 +26,18 @@ import (
 )
 
 // version is set at build time via -ldflags "-X github.com/kocierik/lazyansible/internal/ui.version=x.y.z"
-var version = "1.0.0"
+var version = ""
+
+// Version returns the release version, or the module version for go install.
+func Version() string {
+	if version != "" {
+		return "v" + strings.TrimPrefix(version, "v")
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
 
 // AppMode tracks which overlay (if any) is currently shown.
 type AppMode int
@@ -44,6 +56,9 @@ const (
 	AppModeGalaxy
 	AppModeRunProfiles
 	AppModePlaybookViewer
+	AppModeConfirm
+	AppModePalette
+	AppModeVars
 )
 
 // Config holds the launch-time configuration.
@@ -93,6 +108,14 @@ type App struct {
 	// v0.7 overlays.
 	pbViewerOverlay *PlaybookViewerOverlay
 
+	paletteOverlay *PaletteOverlay
+	varsOverlay    *VarsOverlay
+	helpOffset     int
+
+	// Pending yes/no question (AppModeConfirm).
+	confirmText string
+	confirmYes  func() tea.Cmd
+
 	// Run state.
 	inventory    *core.Inventory
 	playbooks    []*core.Playbook
@@ -105,6 +128,10 @@ type App struct {
 	vaultPasswordFile string          // temp file path (cleaned up after run)
 	retryHosts        []string        // failed hosts from last run, for retry
 	runRecord         *history.Record // in-progress record, saved on finish
+	lastRecord        *history.Record // last started run, for retry and export
+	runDone           chan struct{}   // closed when the ansible process is gone
+	quitting          bool            // quit as soon as the run has stopped
+	vaultFiles        bool            // the project contains vault-encrypted files
 
 	// v0.4 state.
 	sshExtraVars   string // applied SSH profile extra-vars
@@ -112,10 +139,7 @@ type App struct {
 	logsFullscreen bool   // Z toggles logs to full height
 
 	// v0.5 state.
-	linting    bool   // ansible-lint run in progress
-	lastExport string // path of last Markdown export
-
-	// v0.6 state (nothing extra — overlays are self-contained)
+	linting bool // ansible-lint run in progress
 
 	// v0.7 state.
 	notifyOnFinish bool // send desktop notification when run completes
@@ -146,6 +170,8 @@ func New(cfg Config) *App {
 	a.galaxyOverlay = newGalaxyOverlay(0, 0)
 	a.runProfilesOverlay = newRunProfilesOverlay(0, 0)
 	a.pbViewerOverlay = newPlaybookViewerOverlay(0, 0)
+	a.paletteOverlay = newPaletteOverlay()
+	a.varsOverlay = &VarsOverlay{}
 
 	a.updateFocus()
 	return a
@@ -155,6 +181,28 @@ func (a *App) SetProgram(p *tea.Program) { a.program = p }
 
 // SetNotifyOnFinish enables desktop notifications at run completion.
 func (a *App) SetNotifyOnFinish(v bool) { a.notifyOnFinish = v }
+
+// SetDefaults pre-enables --check and --diff.
+func (a *App) SetDefaults(check, diff bool) {
+	a.pbPanel.SetCheckMode(check)
+	a.pbPanel.SetDiffMode(diff)
+}
+
+// Shutdown stops a run that is still going and removes temp files. Call it after
+// the Bubble Tea program has ended, however it ended.
+func (a *App) Shutdown() {
+	if a.cancelRun != nil {
+		a.cancelRun()
+	}
+	if a.runDone != nil {
+		select {
+		case <-a.runDone:
+		case <-time.After(10 * time.Second): // longer than the runner's own grace period
+		}
+	}
+	a.cleanupVaultFile()
+	a.cleanupTempPlaybook()
+}
 
 func (a *App) Init() tea.Cmd {
 	return tea.Batch(
@@ -169,9 +217,11 @@ func (a *App) Init() tea.Cmd {
 type inventoryLoadedMsg struct {
 	inv  *core.Inventory
 	path string // absolute path passed to ansible -i (set after auto-discovery)
+	err  error  // the inventory could not be read; inv is empty
 }
 type playbooksLoadedMsg struct{ pbs []*core.Playbook }
-type vaultScanDoneMsg struct{ hasVault bool }
+type vaultScanDoneMsg struct{ files []string }
+type tickMsg struct{}
 type lintFinishedMsg struct{ exitCode int }
 type exportDoneMsg struct {
 	path string
@@ -189,16 +239,8 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, nil
 	}
 
-	// Mouse events: only handle left-click for panel focus; discard everything
-	// else (motion, scroll, hover) so mouse movement never triggers a full
-	// rerender and never reaches text-input overlays (which would cause lag).
 	if mouse, ok := msg.(tea.MouseMsg); ok {
-		if mouse.Action == tea.MouseActionPress && mouse.Button == tea.MouseButtonLeft {
-			if a.mode == AppModeNormal {
-				a.handleMouseClick(mouse.X, mouse.Y)
-			}
-		}
-		return a, nil
+		return a, a.handleMouse(mouse)
 	}
 
 	// Editor done: reload content and show status.
@@ -208,9 +250,9 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else {
 			// Reload the viewer if it's open and still shows the same file.
 			a.pbViewerOverlay.Reload()
-			a.statusMsg = fmt.Sprintf("Saved: %s", ed.Path)
+			a.statusMsg = fmt.Sprintf("Edited: %s", ed.Path)
 		}
-		return a, nil
+		return a, tea.Batch(loadInventoryCmd(a.config), loadPlaybooksCmd(a.config))
 	}
 
 	// Two-step open: resolved path → launch editor.
@@ -218,10 +260,14 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return a, editor.Open(ep.path)
 	}
 
-	if a.mode != AppModeNormal {
-		return a.updateOverlay(msg)
+	if key, ok := msg.(tea.KeyMsg); ok {
+		if a.mode != AppModeNormal {
+			return a.updateOverlay(msg)
+		}
+		return a.updateNormalKeys(key)
 	}
 
+	// Results of background work must be handled whatever overlay is open.
 	switch msg := msg.(type) {
 
 	case inventoryLoadedMsg:
@@ -229,102 +275,187 @@ func (a *App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		a.invPanel.SetInventory(msg.inv)
 		if msg.path != "" {
 			a.config.InventoryPath = msg.path
-			a.envSwitchOverlay.Scan(a.config.WorkDir, a.config.InventoryPath)
 		}
-		a.statusMsg = fmt.Sprintf("Inventory: %d hosts, %d groups",
-			len(msg.inv.Hosts), len(msg.inv.Groups))
+		a.statusMsg = fmt.Sprintf("Inventory: %d hosts, %d groups", len(msg.inv.Hosts), len(msg.inv.Groups))
+		if msg.err != nil {
+			a.statusMsg = "Inventory error: " + msg.err.Error()
+		}
 
 	case playbooksLoadedMsg:
 		a.playbooks = msg.pbs
 		a.pbPanel.SetPlaybooks(msg.pbs)
-		a.statusMsg = fmt.Sprintf("Found %d playbooks", len(msg.pbs))
 
 	case vaultScanDoneMsg:
-		if msg.hasVault {
-			a.statusMsg = "⚠ Vault-encrypted files detected — press V to set password"
+		a.vaultFiles = len(msg.files) > 0
+		a.vaultOverlay.encryptedFiles = msg.files
+
+	case tickMsg:
+		if a.running {
+			return a, tick() // redraws the elapsed time
 		}
 
 	case runner.LogMsg:
 		a.logsPanel.AddLine(msg.Line)
 
+	case runner.TaskMsg:
+		a.statusPanel.SetTask(msg.Name)
+
 	case runner.HostStatusMsg:
 		a.statusPanel.UpdateHost(msg.Host, msg.Status, msg.Task)
+
+	case runner.HostRecapMsg:
+		a.statusPanel.SetRecap(msg.Host, msg.Counts)
 
 	case runner.RunFinishedMsg:
 		return a, a.handleRunFinished(msg)
 
 	case lintFinishedMsg:
 		a.linting = false
+		a.cancelRun()
 		if msg.exitCode == 0 {
 			a.statusMsg = "ansible-lint: no issues found ✓"
 		} else {
 			a.statusMsg = fmt.Sprintf("ansible-lint: issues found (exit %d) — see logs", msg.exitCode)
+		}
+		if a.quitting {
+			return a, tea.Quit
 		}
 
 	case exportDoneMsg:
 		if msg.err != nil {
 			a.statusMsg = "Export failed: " + msg.err.Error()
 		} else {
-			a.lastExport = msg.path
 			a.statusMsg = "Exported → " + msg.path
 		}
 
 	case panels.RunRequestMsg:
 		return a, a.startRun(msg)
 
-	case EnvSwitchMsg:
-		return a, a.switchInventory(msg.Path)
+	case panels.HostSelectedMsg:
+		a.logsPanel.SetHost(msg.Host)
+		a.focused = core.PanelLogs
+		a.updateFocus()
+		a.statusMsg = "Showing " + msg.Host + " only — esc shows all"
 
-	case SSHProfileAppliedMsg:
-		a.sshExtraVars = msg.ExtraVars
-		if msg.ExtraVars != "" {
-			a.statusMsg = "SSH profile applied (will be used on next run)"
-		} else {
-			a.statusMsg = "SSH profile cleared"
-		}
-		a.mode = AppModeNormal
-		return a, nil
-
-	case galaxyLoadedMsg:
+	case galaxyLoadedMsg, galaxyInstallDoneMsg:
 		return a, a.galaxyOverlay.Update(msg)
-
-	case galaxyInstallDoneMsg:
-		return a, a.galaxyOverlay.Update(msg)
-
-	case RunProfileLoadMsg:
-		a.applyRunProfile(msg.Profile)
-		a.mode = AppModeNormal
-		a.statusMsg = fmt.Sprintf("Profile loaded: %s", msg.Profile.Name)
-		return a, nil
 
 	case errMsg:
 		a.statusMsg = "Error: " + msg.err.Error()
 
-	case tea.KeyMsg:
-		return a.updateNormalKeys(msg)
+	default:
+		if a.mode != AppModeNormal {
+			return a.updateOverlay(msg) // e.g. cursor blink
+		}
 	}
+	return a, nil
+}
 
-	return a, a.delegateToPanel(msg)
+func tick() tea.Cmd {
+	return tea.Tick(time.Second, func(time.Time) tea.Msg { return tickMsg{} })
+}
+
+// ask opens a yes/no question; yes runs only when the user confirms.
+func (a *App) ask(text string, yes func() tea.Cmd) {
+	a.confirmText = text
+	a.confirmYes = yes
+	a.mode = AppModeConfirm
+}
+
+// quit leaves the program, asking first when that would stop a run.
+func (a *App) quit() tea.Cmd {
+	if !a.running && !a.linting {
+		return tea.Quit
+	}
+	a.ask("A run is in progress. Stop it and quit?", func() tea.Cmd {
+		a.quitting = true
+		a.stopRun()
+		return nil // handleRunFinished quits once ansible is gone
+	})
+	return nil
+}
+
+func (a *App) stopRun() {
+	if (a.running || a.linting) && a.cancelRun != nil {
+		a.cancelRun()
+		a.statusMsg = "Stopping…"
+	}
+}
+
+func (a *App) setLimit(limit string) {
+	a.pbPanel.SetLimit(limit)
+	a.invPanel.SetLimit(limit)
+	if limit == "" {
+		a.statusMsg = "Limit cleared"
+	} else {
+		a.statusMsg = "Limit → " + limit
+	}
+}
+
+// inputActive reports whether the focused panel is taking text input.
+func (a *App) inputActive() bool {
+	switch a.focused {
+	case core.PanelInventory:
+		return a.invPanel.FilterActive()
+	case core.PanelPlaybooks:
+		return a.pbPanel.FilterActive()
+	case core.PanelLogs:
+		return a.logsPanel.SearchActive()
+	}
+	return false
 }
 
 func (a *App) updateNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	// When the log panel's search bar is active, forward ALL key events to it
-	// so global shortcuts (q, V, etc.) don't fire during text input.
-	if a.focused == core.PanelLogs && a.logsPanel.SearchActive() {
+	// While a filter or search is being typed, forward ALL keys to the panel so
+	// that global shortcuts (q, V, etc.) don't fire.
+	if a.inputActive() {
 		return a, a.delegateToPanel(msg)
 	}
 
 	switch msg.String() {
 	case "ctrl+c", "q":
-		if a.cancelRun != nil {
-			a.cancelRun()
-		}
-		a.cleanupVaultFile()
-		a.cleanupTempPlaybook()
-		return a, tea.Quit
+		return a, a.quit()
 
 	case "?":
 		a.mode = AppModeHelp
+		a.helpOffset = 0
+		return a, nil
+
+	case ":":
+		a.paletteOverlay.Reset()
+		a.mode = AppModePalette
+		return a, nil
+
+	case "esc":
+		// Peel off one layer at a time: filter first, then the limit.
+		switch {
+		case a.focused == core.PanelLogs:
+			return a, a.delegateToPanel(msg)
+		case a.focused == core.PanelInventory && a.invPanel.ClearFilter():
+		case a.focused == core.PanelPlaybooks && a.pbPanel.ClearFilter():
+		case a.pbPanel.CurrentLimit() != "":
+			a.setLimit("")
+		}
+		return a, nil
+
+	case "S":
+		if !a.running && !a.linting {
+			a.statusMsg = "Nothing is running"
+			return a, nil
+		}
+		a.ask("Stop the current run?", func() tea.Cmd { a.stopRun(); return nil })
+		return a, nil
+
+	case "v":
+		if a.focused == core.PanelInventory && a.inventory != nil {
+			if h := a.invPanel.SelectedHost(); h != "" {
+				a.varsOverlay.Load(h, a.inventory.EffectiveVars(h, true))
+				a.mode = AppModeVars
+			} else if g := a.invPanel.SelectedGroup(); g != "" {
+				a.varsOverlay.Load(g+" (group)", a.inventory.EffectiveVars(g, false))
+				a.mode = AppModeVars
+			}
+		}
 		return a, nil
 
 	case "tab":
@@ -380,7 +511,7 @@ func (a *App) updateNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "t":
 		if a.focused == core.PanelPlaybooks {
 			if pb := a.pbPanel.SelectedPlaybook(); pb != nil {
-				a.tagsOverlay.SetTags(pb.Tags)
+				a.tagsOverlay.SetTags(pb.Tags, a.pbPanel.SelectedTags())
 				a.mode = AppModeTagsBrowser
 				return a, nil
 			}
@@ -399,15 +530,18 @@ func (a *App) updateNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, nil
 
 	case "R":
-		if len(a.retryHosts) > 0 && !a.running {
-			limit := strings.Join(a.retryHosts, ",")
-			a.pbPanel.SetLimit(limit)
-			a.statusMsg = fmt.Sprintf("Retry limit set: %s", limit)
-		} else if a.running {
+		switch {
+		case a.running:
 			a.statusMsg = "Cannot retry while a run is in progress"
-		} else {
+		case len(a.retryHosts) == 0 || a.lastRecord == nil:
 			a.statusMsg = "No failed hosts to retry"
+		default:
+			rec := *a.lastRecord
+			rec.Limit = strings.Join(a.retryHosts, ",")
+			a.ask(fmt.Sprintf("Run %s again on %s?", rec.PlaybookName, rec.Limit),
+				func() tea.Cmd { return a.launch(rec) })
 		}
+		return a, nil
 
 	// ── v0.4 overlays ─────────────────────────────────────────────────────
 
@@ -447,13 +581,11 @@ func (a *App) updateNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.statusMsg = fmt.Sprintf("Linting %s…", pb.Name)
 			ctx, cancel := context.WithCancel(a.ctx)
 			a.cancelRun = cancel
-			sendFn := func(m tea.Msg) {
-				if a.program != nil {
-					a.program.Send(m)
-				}
-			}
+			done := make(chan struct{})
+			a.runDone = done
 			return a, func() tea.Msg {
-				msg := runner.LintCmd(ctx, pb.Path, sendFn)()
+				defer close(done)
+				msg := runner.LintCmd(ctx, pb.Path, a.send)()
 				if rf, ok := msg.(runner.RunFinishedMsg); ok {
 					return lintFinishedMsg{exitCode: rf.ExitCode}
 				}
@@ -469,7 +601,7 @@ func (a *App) updateNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			a.statusMsg = "Nothing to export yet"
 			return a, nil
 		}
-		rec := a.runRecord // may be nil if run already finished
+		rec := a.lastRecord
 		workDir := a.config.WorkDir
 		return a, func() tea.Msg {
 			path, err := exportRunMarkdown(workDir, rec, lines)
@@ -484,6 +616,23 @@ func (a *App) updateNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return a, tea.Batch(loadInventoryCmd(a.config), loadPlaybooksCmd(a.config))
 
 	case " ":
+		// Add the host to the run limit, or remove it.
+		if host := a.invPanel.SelectedHost(); a.focused == core.PanelInventory && host != "" {
+			var names []string
+			found := false
+			for _, n := range strings.Split(a.pbPanel.CurrentLimit(), ",") {
+				if n == host {
+					found = true
+				} else if n != "" {
+					names = append(names, n)
+				}
+			}
+			if !found {
+				names = append(names, host)
+			}
+			a.setLimit(strings.Join(names, ","))
+			return a, nil
+		}
 		// Playbook viewer: show YAML source of selected playbook.
 		if a.focused == core.PanelPlaybooks {
 			if pb := a.pbPanel.SelectedPlaybook(); pb != nil {
@@ -543,13 +692,11 @@ func (a *App) updateNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "enter":
 		if a.focused == core.PanelInventory {
-			if host := a.invPanel.SelectedHost(); host != "" {
-				a.pbPanel.SetLimit(host)
-				a.statusMsg = "Limit → " + host
-			} else if group := a.invPanel.SelectedGroup(); group != "" {
-				a.pbPanel.SetLimit(group)
-				a.statusMsg = "Limit → " + group + " (group)"
+			name := a.invPanel.SelectedHost() + a.invPanel.SelectedGroup() // one of them is empty
+			if name == a.pbPanel.CurrentLimit() {
+				name = ""
 			}
+			a.setLimit(name)
 			return a, nil
 		}
 	}
@@ -558,14 +705,33 @@ func (a *App) updateNormalKeys(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (a *App) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
-	if key, ok := msg.(tea.KeyMsg); ok && key.String() == "esc" {
-		a.mode = AppModeNormal
-		return a, nil
+	if key, ok := msg.(tea.KeyMsg); ok {
+		switch {
+		case a.mode == AppModeConfirm:
+			a.mode = AppModeNormal
+			if k := key.String(); k == "y" || k == "Y" || k == "enter" {
+				return a, a.confirmYes()
+			}
+			return a, nil
+		case key.String() == "ctrl+c":
+			a.mode = AppModeNormal
+			return a, a.quit()
+		case key.String() == "esc" && !a.overlayTakesEsc():
+			a.mode = AppModeNormal
+			return a, nil
+		}
 	}
 
 	if a.mode == AppModeHelp {
-		if _, ok := msg.(tea.KeyMsg); ok {
-			a.mode = AppModeNormal
+		if key, ok := msg.(tea.KeyMsg); ok {
+			switch key.String() {
+			case "j", "down":
+				a.helpOffset++
+			case "k", "up":
+				a.helpOffset--
+			default:
+				a.mode = AppModeNormal
+			}
 		}
 		return a, nil
 	}
@@ -579,6 +745,22 @@ func (a *App) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	var cmd tea.Cmd
 	switch a.mode {
+
+	case AppModePalette:
+		cmd = a.paletteOverlay.Update(msg)
+		if isEnter && cmd != nil {
+			if pr, ok := evalCmd(cmd).(PaletteRunMsg); ok {
+				a.mode = AppModeNormal
+				if pr.Binding.panel != anyPanel {
+					a.focused = pr.Binding.panel
+					a.updateFocus()
+				}
+				return a.updateNormalKeys(pr.Binding.keyMsg())
+			}
+		}
+
+	case AppModeVars:
+		cmd = a.varsOverlay.Update(msg)
 
 	case AppModeAdHoc:
 		cmd = a.adhocOverlay.Update(msg)
@@ -641,7 +823,7 @@ func (a *App) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cmd != nil {
 			if hr, ok := evalCmd(cmd).(HistoryRunMsg); ok {
 				a.mode = AppModeNormal
-				return a, a.startRunFromHistory(hr.Record)
+				return a, a.launch(*hr.Record)
 			}
 		}
 
@@ -649,8 +831,17 @@ func (a *App) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = a.rolesOverlay.Update(msg)
 		if cmd != nil {
 			if rr, ok := evalCmd(cmd).(RoleRunMsg); ok {
-				a.mode = AppModeNormal
-				return a, a.startRoleRun(rr)
+				target := rr.Limit
+				if target == "" {
+					target = "ALL hosts"
+				}
+				a.ask(fmt.Sprintf("Run role %s on %s?", rr.RoleName, target), func() tea.Cmd {
+					return a.launch(history.Record{
+						Kind: "role", PlaybookName: "role:" + rr.RoleName, PlaybookPath: rr.RolePath,
+						Inventory: rr.Inventory, Limit: rr.Limit,
+					})
+				})
+				return a, nil
 			}
 		}
 
@@ -668,6 +859,9 @@ func (a *App) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// SSHProfile has a form with textinputs; only eval on Enter.
 		if isEnter && cmd != nil {
 			if sp, ok := evalCmd(cmd).(SSHProfileAppliedMsg); ok {
+				if sp.ExtraVars == a.sshExtraVars {
+					sp.ExtraVars = "" // applying the active profile again turns it off
+				}
 				a.sshExtraVars = sp.ExtraVars
 				if sp.ExtraVars != "" {
 					a.statusMsg = "SSH profile applied"
@@ -687,10 +881,8 @@ func (a *App) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd = a.runProfilesOverlay.Update(msg)
 		if isEnter && cmd != nil {
 			if rp, ok := evalCmd(cmd).(RunProfileLoadMsg); ok {
-				a.applyRunProfile(rp.Profile)
 				a.mode = AppModeNormal
-				a.statusMsg = fmt.Sprintf("Profile loaded: %s", rp.Profile.Name)
-				return a, nil
+				return a, a.applyRunProfile(rp.Profile)
 			}
 		}
 
@@ -706,6 +898,25 @@ func (a *App) updateOverlay(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return a, cmd
+}
+
+// overlayTakesEsc reports whether esc should close a form or filter inside the
+// overlay rather than the overlay itself.
+func (a *App) overlayTakesEsc() bool {
+	switch a.mode {
+	case AppModeSSHProfile:
+		return a.sshProfileOverlay.mode == sshFormAdd
+	case AppModeRunProfiles:
+		return a.runProfilesOverlay.mode == rpModeSave
+	case AppModeGalaxy:
+		g := a.galaxyOverlay
+		return g.mode != galaxyModeList || g.filterActive || g.filterQuery != ""
+	case AppModeRoles:
+		return a.rolesOverlay.filtering
+	case AppModeTagsBrowser:
+		return a.tagsOverlay.filtering
+	}
+	return false
 }
 
 // isEnterKey reports whether msg is a key-press of Enter.
@@ -745,9 +956,21 @@ func (a *App) View() string {
 		return "Initializing…"
 	}
 
+	if a.width < minWidth || a.height < minHeight {
+		return truncateStr(fmt.Sprintf("Terminal too small: need %dx%d", minWidth, minHeight), a.width)
+	}
+
 	switch a.mode {
 	case AppModeHelp:
 		return a.renderOverlay(a.helpContent())
+	case AppModeConfirm:
+		return a.renderOverlay(overlayBoxStyle.Width(min(a.width-4, 60)).Render(
+			a.confirmText + "\n\n" + overlayActiveInputStyle.Render("[y/enter] yes") +
+				overlayHintStyle.Render("   [any other key] no")))
+	case AppModePalette:
+		return a.renderOverlay(a.paletteOverlay.View())
+	case AppModeVars:
+		return a.renderOverlay(a.varsOverlay.View())
 	case AppModeAdHoc:
 		return a.renderOverlay(a.adhocOverlay.View())
 	case AppModeExtraVars:
@@ -775,73 +998,55 @@ func (a *App) View() string {
 	return a.baseView()
 }
 
-// topPanelHeight is the fixed row count reserved for the inventory/playbooks/status row.
-// Keeping this constant avoids any dynamic arithmetic that could introduce off-by-one
-// errors when log lines stream in. Adjust if you want more/less space at the top.
-const topPanelHeight = 14
+// Smallest terminal the layout supports.
+const (
+	minWidth  = 50
+	minHeight = 16
+)
+
+// layout returns the height of the top row and the widths of its three panels.
+func (a *App) layout() (topH, invW, pbW, statusW int) {
+	topH = max(8, min((a.height-2)*2/5, 20))
+	invW = a.width * 3 / 10
+	pbW = a.width * 3 / 10
+	return topH, invW, pbW, a.width - invW - pbW
+}
 
 func (a *App) baseView() string {
-	// Layout: header(1) + topRow(topPanelHeight) + logsBox(rest) + statusBar(1) = a.height
-	available := a.height - 2 // subtract header and statusBar
-	header := strings.TrimRight(a.renderHeader(), "\n")
-	statusBar := strings.TrimRight(a.renderStatusBar(), "\n")
+	// header(1) + topRow(topH) + logs(rest) + statusBar(1) = a.height
+	available := a.height - 2
+	header, statusBar := a.renderHeader(), a.renderStatusBar()
 
-	var logsView string
 	if a.logsFullscreen {
-		logsView = strings.TrimRight(
-			a.wrapPanel(a.logsPanel.View(), a.width, available, true, "Logs"), "\n")
-		return forceHeight(header+"\n"+logsView+"\n"+statusBar, a.height)
+		logs := a.wrapPanel(a.logsPanel.View(), a.width, available, true, "[4] Logs")
+		return forceHeight(header+"\n"+logs+"\n"+statusBar, a.height)
 	}
 
-	// Top row gets a fixed height; logs get everything else.
-	topH := topPanelHeight
-	if topH > available-4 {
-		topH = available - 4 // guarantee at least 4 rows for logs
-	}
-	botH := available - topH
+	topH, invW, pbW, statusW := a.layout()
+	topRow := lipgloss.JoinHorizontal(lipgloss.Top,
+		a.wrapPanel(a.invPanel.View(), invW, topH, a.focused == core.PanelInventory, "[1] Inventory"),
+		a.wrapPanel(a.pbPanel.View(), pbW, topH, a.focused == core.PanelPlaybooks, "[2] Playbooks"),
+		a.wrapPanel(a.statusPanel.View(), statusW, topH, a.focused == core.PanelStatus, "[3] Status"))
+	logs := a.wrapPanel(a.logsPanel.View(), a.width, available-topH, a.focused == core.PanelLogs, "[4] Logs")
 
-	invW := a.width / 4
-	pbW := a.width / 4
-	statusW := a.width - invW - pbW
-
-	invView := strings.TrimRight(
-		a.wrapPanel(a.invPanel.View(), invW, topH, a.focused == core.PanelInventory, "Inventory"), "\n")
-	pbView := strings.TrimRight(
-		a.wrapPanel(a.pbPanel.View(), pbW, topH, a.focused == core.PanelPlaybooks, "Playbooks"), "\n")
-	statusView := strings.TrimRight(
-		a.wrapPanel(a.statusPanel.View(), statusW, topH, a.focused == core.PanelStatus, "Status"), "\n")
-	topRow := strings.TrimRight(
-		lipgloss.JoinHorizontal(lipgloss.Top, invView, pbView, statusView), "\n")
-	logsView = strings.TrimRight(
-		a.wrapPanel(a.logsPanel.View(), a.width, botH, a.focused == core.PanelLogs, "Logs"), "\n")
-
-	// Assemble and guarantee exactly a.height rows so alt-screen never scrolls.
-	return forceHeight(header+"\n"+topRow+"\n"+logsView+"\n"+statusBar, a.height)
+	// Guarantee exactly a.height rows so alt-screen never scrolls.
+	return forceHeight(header+"\n"+topRow+"\n"+logs+"\n"+statusBar, a.height)
 }
 
 func (a *App) renderOverlay(content string) string {
-	return lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, content)
+	return lipgloss.NewStyle().MaxWidth(a.width).MaxHeight(a.height).Render(
+		lipgloss.Place(a.width, a.height, lipgloss.Center, lipgloss.Center, content))
 }
 
 // wrapPanel wraps content in a bordered panel box of exactly w×h terminal cells.
 // title is injected into the top border line (e.g. "╭─ Inventory ───╮").
 func (a *App) wrapPanel(content string, w, h int, focused bool, title string) string {
-	// Inner dimensions: width-4 (border 2 + padding 2), height-2 (border top+bottom).
-	innerW := w - 4
-	innerH := h - 2
-	if innerW < 1 {
-		innerW = 1
-	}
-	if innerH < 1 {
-		innerH = 1
-	}
-	content = clipLines(content, innerH)
-
-	style := panelStyle.Width(innerW).Height(innerH)
+	// lipgloss widths include the padding but not the border.
+	style := panelStyle
 	if focused {
-		style = panelFocusedStyle.Width(innerW).Height(innerH)
+		style = panelFocusedStyle
 	}
-	rendered := style.Render(content)
+	rendered := style.Width(w - 2).Height(h - 2).MaxHeight(h).Render(clipLines(content, h-2))
 
 	// Inject the panel title into the top border line.
 	if title != "" {
@@ -1014,14 +1219,12 @@ func (a *App) renderHeader() string {
 		Foreground(lipgloss.Color("#06B6D4")).Bold(true)
 	verStyle := lipgloss.NewStyle().
 		Foreground(lipgloss.Color("#334155"))
-	sepStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#1E293B"))
 	badgeMuted := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#64748B"))
+		Foreground(lipgloss.Color("#94A3B8"))
 
 	// ── Logo section ──────────────────────────────────────────────────────
 	logo := logoStyle.Render("⚡ lazyansible") +
-		verStyle.Render(" v"+version)
+		verStyle.Render(" "+Version())
 
 	// ── State badges ──────────────────────────────────────────────────────
 	var badges []string
@@ -1030,6 +1233,9 @@ func (a *App) renderHeader() string {
 			Foreground(lipgloss.Color("#F59E0B")).Bold(true).
 			Background(lipgloss.Color("#1C1A0E")).
 			Padding(0, 1).Render("🔐 vault"))
+	} else if a.vaultFiles {
+		badges = append(badges, lipgloss.NewStyle().
+			Foreground(lipgloss.Color("#F59E0B")).Render("vault locked: V"))
 	}
 	if a.sshExtraVars != "" {
 		badges = append(badges, lipgloss.NewStyle().
@@ -1059,60 +1265,21 @@ func (a *App) renderHeader() string {
 		badgeStr = "  " + strings.Join(badges, " ")
 	}
 
-	// ── Inventory name (right-aligned) ────────────────────────────────────
-	invName := ""
-	if a.config.InventoryPath != "" {
-		invName = badgeMuted.Render("  " + filepath.Base(a.config.InventoryPath))
-	}
-
 	left := logo + badgeStr
 
-	// ── Tab bar ───────────────────────────────────────────────────────────
-	type tab struct {
-		num   string
-		label string
-		panel core.Panel
+	// ── Run context (right-aligned) ───────────────────────────────────────
+	var context []string
+	if a.config.InventoryPath != "" {
+		context = append(context, inventoryDisplayName(a.config.InventoryPath, a.config.WorkDir))
 	}
-	tabs := []tab{
-		{"1", "Inventory", core.PanelInventory},
-		{"2", "Playbooks", core.PanelPlaybooks},
-		{"3", "Status", core.PanelStatus},
-		{"4", "Logs", core.PanelLogs},
+	if limit := a.pbPanel.CurrentLimit(); limit != "" {
+		context = append(context, "limit "+limit)
 	}
+	room := a.width - 4 - lipgloss.Width(left)
+	right := badgeMuted.Render(truncateStr(strings.Join(context, " · "), room))
+	gap := max(1, a.width-2-lipgloss.Width(left)-lipgloss.Width(right))
 
-	var tabParts []string
-	for _, t := range tabs {
-		numPart := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#475569")).
-			Render(t.num + " ")
-		if t.panel == a.focused {
-			// Active tab: bright, underlined appearance
-			active := lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#06B6D4")).Bold(true).
-				Background(lipgloss.Color("#0F2233")).
-				Padding(0, 1).
-				Render(t.num + " " + t.label)
-			tabParts = append(tabParts, active)
-		} else {
-			inactive := lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#64748B")).
-				Padding(0, 1).
-				Render(numPart + t.label)
-			tabParts = append(tabParts, inactive)
-		}
-	}
-	tabBar := strings.Join(tabParts, sepStyle.Render(" "))
-
-	right := tabBar + invName
-
-	gap := a.width - lipgloss.Width(left) - lipgloss.Width(right) - 2
-	if gap < 1 {
-		gap = 1
-	}
-
-	return headerStyle.
-		Width(a.width).
-		Padding(0, 1).
+	return headerStyle.Width(a.width).Padding(0, 1).MaxHeight(1).
 		Render(left + strings.Repeat(" ", gap) + right)
 }
 
@@ -1141,10 +1308,10 @@ func (a *App) renderStatusBar() string {
 	case core.PanelInventory:
 		contextGroup = []string{
 			pill("enter", "set limit"),
+			pill("space", "add host"),
+			pill("/", "filter"),
 			pill("v", "vars"),
-			pill("E", "edit vars"),
 			pill("!", "ad-hoc"),
-			pill("I", "reload"),
 			pill("N", "env"),
 		}
 	case core.PanelPlaybooks:
@@ -1158,231 +1325,62 @@ func (a *App) renderStatusBar() string {
 		}
 		contextGroup = []string{
 			pill("r", "run"),
-			pill("space", "view"),
-			pill("E", "edit"),
-			pill("t", "tags"),
 			pill("c", "check"+checkMark),
 			pill("d", "diff"+diffMark),
-			pill("L", "lint"),
+			pill("t", "tags"),
+			pill("/", "filter"),
+			pill("space", "view"),
+			pill("E", "edit"),
 			pill("F", "profiles"),
 		}
 	case core.PanelLogs:
+		zoom := "fullscreen"
 		if a.logsFullscreen {
-			contextGroup = []string{
-				pill("/", "search"),
-				pill("f", "filter"),
-				pill("j/k", "scroll"),
-				pill("G", "end"),
-				pill("T", "time"),
-				pill("ctrl+l", "clear"),
-				pill("X", "export"),
-				pill("Z", "normal"),
-			}
-		} else {
-			contextGroup = []string{
-				pill("/", "search"),
-				pill("f", "filter"),
-				pill("j/k", "scroll"),
-				pill("T", "time"),
-				pill("ctrl+l", "clear"),
-				pill("Z", "fullscreen"),
-			}
+			zoom = "normal"
+		}
+		contextGroup = []string{
+			pill("/", "search"),
+			pill("f", "filter"),
+			pill("Z", zoom),
+			pill("w", "wrap"),
+			pill("T", "time"),
+			pill("X", "export"),
 		}
 	case core.PanelStatus:
 		contextGroup = []string{
-			pill("r", "run"),
+			pill("enter", "host logs"),
 		}
 		if len(a.retryHosts) > 0 {
 			contextGroup = append(contextGroup, pill("R", "retry"))
 		}
 	}
 
-	// ── Global shortcuts (always visible) ─────────────────────────────────
-	globalGroup := []string{
-		pill("A", "galaxy"),
-		pill("H", "history"),
-		pill("V", "vault"),
-		pill("?", "help"),
-		pill("q", "quit"),
+	if a.running || a.linting {
+		contextGroup = append([]string{pill("S", "stop")}, contextGroup...)
+	}
+	globalGroup := []string{pill(":", "commands"), pill("?", "help"), pill("q", "quit")}
+
+	// Keep the global keys and the message (up to half the width); drop the
+	// context keys that do not fit.
+	hints := strings.Join(globalGroup, "  ")
+	used := lipgloss.Width(hints) + lipgloss.Width(sep) + min(lipgloss.Width(a.statusMsg)+1, a.width/2)
+	fit := 0
+	for ; fit < len(contextGroup); fit++ {
+		used += lipgloss.Width(contextGroup[fit]) + 2
+		if used > a.width {
+			break
+		}
+	}
+	if fit > 0 {
+		hints = strings.Join(contextGroup[:fit], "  ") + sep + hints
 	}
 
-	// ── Assemble right-side hint string ───────────────────────────────────
-	allPills := append(contextGroup, sep)
-	allPills = append(allPills, globalGroup...)
-
-	// Hard-cap width so it never wraps.
-	maxHintW := a.width * 3 / 4
-	if maxHintW < 30 {
-		maxHintW = 30
-	}
-	hintRaw := strings.Join(allPills, "  ")
-	if lipgloss.Width(hintRaw) > maxHintW {
-		// Fall back to minimal set.
-		minimal := append(contextGroup[:min(len(contextGroup), 4)], sep)
-		minimal = append(minimal, pill("?", "help"), pill("q", "quit"))
-		hintRaw = strings.Join(minimal, "  ")
-	}
-
-	// ── Left: status message ───────────────────────────────────────────────
-	hintW := lipgloss.Width(hintRaw)
-	msgMaxW := a.width - hintW - 4
-	if msgMaxW < 0 {
-		msgMaxW = 0
-	}
-	msg := msgStyle.Render(truncateStr(a.statusMsg, msgMaxW))
-
-	gap := a.width - lipgloss.Width(msg) - hintW - 2
-	if gap < 1 {
-		gap = 1
-	}
-
-	bar := msg + strings.Repeat(" ", gap) + hintRaw
+	msg := msgStyle.Render(truncateStr(a.statusMsg, a.width-lipgloss.Width(hints)-2))
+	gap := max(1, a.width-lipgloss.Width(msg)-lipgloss.Width(hints))
 	return lipgloss.NewStyle().
 		Background(lipgloss.Color("#111827")).
-		Width(a.width).
-		Render(bar)
-}
-
-func (a *App) helpContent() string {
-	// ── Styles ────────────────────────────────────────────────────────────────
-	sectionStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#7C3AED")).Bold(true)
-	keyStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#06B6D4")).Bold(true)
-	descStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#9CA3AF"))
-	dimStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#374151"))
-	colDivStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#374151"))
-
-	// row: fixed-width key badge + description, left-padded.
-	row := func(k, desc string) string {
-		return " " + keyStyle.Render(fmt.Sprintf("%-14s", k)) + descStyle.Render(desc)
-	}
-	blank := ""
-
-	// ── Column 1: Navigation + Inventory ──────────────────────────────────────
-	col1 := strings.Join([]string{
-		sectionStyle.Render(" Navigation"),
-		row("tab/shift+tab", "cycle panels"),
-		row("1 2 3 4", "jump to panel"),
-		row("j / k", "up / down"),
-		row("g / G", "top / bottom"),
-		blank,
-		sectionStyle.Render(" Inventory"),
-		row("enter", "set run limit"),
-		row("space", "expand / collapse"),
-		row("v", "variable browser"),
-		row("E", "edit vars in $EDITOR"),
-		row("!", "ad-hoc command"),
-		row("I", "reload inventory"),
-		row("N", "switch environment"),
-	}, "\n")
-
-	// ── Column 2: Playbooks + Logs ────────────────────────────────────────────
-	col2 := strings.Join([]string{
-		sectionStyle.Render(" Playbooks"),
-		row("r / enter", "run playbook"),
-		row("space", "view YAML source"),
-		row("E", "edit in $EDITOR"),
-		row("c", "--check mode"),
-		row("d", "--diff mode"),
-		row("t", "tags browser"),
-		row("e", "--extra-vars"),
-		row("L", "ansible-lint"),
-		blank,
-		sectionStyle.Render(" Logs"),
-		row("/", "search"),
-		row("n / N", "next / prev match"),
-		row("f", "filter by level"),
-		row("ctrl+d / ctrl+u", "half-page scroll"),
-		row("T", "toggle timestamps"),
-		row("ctrl+l", "clear"),
-		row("Z", "fullscreen toggle"),
-		row("X", "export → Markdown"),
-	}, "\n")
-
-	// ── Column 3: Run Control + Tools + Global ────────────────────────────────
-	col3 := strings.Join([]string{
-		sectionStyle.Render(" Run control"),
-		row("V", "vault password"),
-		row("H", "history browser"),
-		row("R", "retry failed hosts"),
-		blank,
-		sectionStyle.Render(" Tools"),
-		row("O", "role browser"),
-		row("P", "SSH profiles"),
-		row("A", "Ansible Galaxy"),
-		row("F", "run profiles"),
-		blank,
-		sectionStyle.Render(" Vars overlay"),
-		row("e", "edit vars file"),
-		blank,
-		sectionStyle.Render(" Global"),
-		row("?", "toggle help"),
-		row("q / ctrl+c", "quit"),
-		row("click", "focus panel"),
-	}, "\n")
-
-	// ── Sizing ────────────────────────────────────────────────────────────────
-	// Use up to 95% of terminal width, capped at 132 cols.
-	boxW := min(a.width-2, 132)
-	if boxW < 60 {
-		boxW = 60
-	}
-	// Each column gets a third of inner box width; dividers add 1 col each.
-	innerW := boxW - 6 // overlayBoxStyle has Padding(1,2) = 4 + border 2
-	colW := (innerW - 4) / 3
-
-	_ = colDivStyle // used via BorderForeground below
-	cols := lipgloss.JoinHorizontal(lipgloss.Top,
-		lipgloss.NewStyle().Width(colW).Render(col1),
-		lipgloss.NewStyle().
-			Width(1).PaddingLeft(1).PaddingRight(1).
-			BorderLeft(true).BorderRight(true).
-			BorderStyle(lipgloss.NormalBorder()).
-			BorderForeground(lipgloss.Color("#374151")).
-			Render(""),
-		lipgloss.NewStyle().Width(colW).Render(col2),
-		lipgloss.NewStyle().
-			Width(1).PaddingLeft(1).PaddingRight(1).
-			BorderLeft(true).BorderRight(true).
-			BorderStyle(lipgloss.NormalBorder()).
-			BorderForeground(lipgloss.Color("#374151")).
-			Render(""),
-		lipgloss.NewStyle().Width(colW).Render(col3),
-	)
-
-	// ── Header ────────────────────────────────────────────────────────────────
-	titleStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#06B6D4")).Bold(true)
-	versionStyle := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#7C3AED"))
-	hintStyle2 := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("#4B5563"))
-
-	title := titleStyle.Render("lazyansible ") +
-		versionStyle.Render("v"+version) +
-		titleStyle.Render(" — keyboard shortcuts")
-	subhint := hintStyle2.Render("press any key to close")
-	headerGap := boxW - 6 - lipgloss.Width(title) - lipgloss.Width(subhint)
-	if headerGap < 1 {
-		headerGap = 1
-	}
-	header := title + strings.Repeat(" ", headerGap) + subhint
-	divider := dimStyle.Render(strings.Repeat("─", boxW-6))
-
-	content := header + "\n" + divider + "\n" + cols
-
-	// ── Clip to terminal height so the title is never off-screen ─────────────
-	maxBoxH := a.height - 4
-	if maxBoxH < 10 {
-		maxBoxH = 10
-	}
-	content = clipLines(content, maxBoxH-2) // -2 for box border
-
-	return overlayBoxStyle.Width(boxW).Render(content)
+		MaxWidth(a.width).MaxHeight(1).
+		Render(msg + strings.Repeat(" ", gap) + hints)
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
@@ -1412,37 +1410,65 @@ func editorOpenVarsFile(baseDir, subdir, entityName string) tea.Cmd {
 // editorOpenPathMsg carries a path that should be opened in the editor.
 type editorOpenPathMsg struct{ path string }
 
-// handleMouseClick focuses the panel that contains the clicked cell.
-func (a *App) handleMouseClick(x, y int) {
-	if a.mode != AppModeNormal || a.logsFullscreen {
-		return
+// handleMouse focuses and selects on click and scrolls on wheel. All other mouse
+// events are dropped so that moving the mouse never causes work.
+func (a *App) handleMouse(m tea.MouseMsg) tea.Cmd {
+	if m.Action != tea.MouseActionPress {
+		return nil
 	}
-	// Row 0 = header, rows 1..topH = top panels, rows topH+1.. = logs.
-	topH := topPanelHeight
-	if topH > a.height-6 {
-		topH = a.height - 6
+	var wheel tea.KeyMsg
+	switch m.Button {
+	case tea.MouseButtonLeft:
+	case tea.MouseButtonWheelUp:
+		wheel = tea.KeyMsg{Type: tea.KeyUp}
+	case tea.MouseButtonWheelDown:
+		wheel = tea.KeyMsg{Type: tea.KeyDown}
+	default:
+		return nil
 	}
+	scroll := m.Button != tea.MouseButtonLeft
 
-	if y == 0 || y >= a.height-1 {
-		return // header or statusbar
-	}
-
-	if y >= 1 && y <= topH {
-		// Top row: determine which column.
-		invW := a.width / 4
-		pbW := a.width / 4
-		switch {
-		case x < invW:
-			a.focused = core.PanelInventory
-		case x < invW+pbW:
-			a.focused = core.PanelPlaybooks
-		default:
-			a.focused = core.PanelStatus
+	if a.mode != AppModeNormal {
+		if scroll && a.mode != AppModeConfirm {
+			_, cmd := a.updateOverlay(wheel)
+			return cmd
 		}
-	} else {
+		return nil
+	}
+	if m.Y < 1 || m.Y >= a.height-1 || a.inputActive() {
+		return nil // header, status bar, or typing
+	}
+
+	topH, invW, pbW, _ := a.layout()
+	row := m.Y - 2 // header and top border
+	switch {
+	case a.logsFullscreen || m.Y > topH:
 		a.focused = core.PanelLogs
+	case m.X < invW:
+		a.focused = core.PanelInventory
+		if !scroll {
+			a.invPanel.ClickRow(row)
+		}
+	case m.X < invW+pbW:
+		a.focused = core.PanelPlaybooks
+		if !scroll {
+			a.pbPanel.ClickRow(row)
+		}
+	default:
+		a.focused = core.PanelStatus
+		if !scroll {
+			a.statusPanel.ClickRow(row)
+		}
 	}
 	a.updateFocus()
+	if !scroll {
+		return nil
+	}
+	if a.focused == core.PanelLogs {
+		a.logsPanel.Update(wheel)
+		a.logsPanel.Update(wheel)
+	}
+	return a.delegateToPanel(wheel)
 }
 
 func (a *App) cycleFocus(dir int) {
@@ -1471,28 +1497,18 @@ func (a *App) updateFocus() {
 }
 
 func (a *App) resizePanels() {
-	available := a.height - 2
-	invW := a.width / 4
-	pbW := a.width / 4
-	statusW := a.width - invW - pbW
-
+	topH, invW, pbW, statusW := a.layout()
+	logsH := a.height - 2 - topH
 	if a.logsFullscreen {
-		a.invPanel.SetSize(invW-4, 1)
-		a.pbPanel.SetSize(pbW-4, 1)
-		a.statusPanel.SetSize(statusW-4, 1)
-		a.logsPanel.SetSize(a.width-4, available-2)
-	} else {
-		topH := topPanelHeight
-		if topH > available-4 {
-			topH = available - 4
-		}
-		botH := available - topH
-		a.invPanel.SetSize(invW-4, topH-2)
-		a.pbPanel.SetSize(pbW-4, topH-2)
-		a.statusPanel.SetSize(statusW-4, topH-2)
-		a.logsPanel.SetSize(a.width-4, botH-2)
+		logsH = a.height - 2
 	}
+	a.invPanel.SetSize(invW-4, topH-2)
+	a.pbPanel.SetSize(pbW-4, topH-2)
+	a.statusPanel.SetSize(statusW-4, topH-2)
+	a.logsPanel.SetSize(a.width-4, logsH-2)
 
+	a.paletteOverlay.width, a.paletteOverlay.height = a.width, a.height
+	a.varsOverlay.width, a.varsOverlay.height = a.width, a.height
 	a.adhocOverlay.width = a.width
 	a.adhocOverlay.height = a.height
 	a.extraVarsOverlay.width = a.width
@@ -1519,36 +1535,14 @@ func (a *App) resizePanels() {
 
 // ─── Run lifecycle ────────────────────────────────────────────────────────────
 
+func (a *App) send(m tea.Msg) {
+	if a.program != nil {
+		a.program.Send(m)
+	}
+}
+
 func (a *App) startRun(req panels.RunRequestMsg) tea.Cmd {
-	if a.running {
-		a.statusMsg = "A run is already in progress"
-		return nil
-	}
-	if err := runner.CheckBinary(); err != nil {
-		a.statusMsg = err.Error()
-		return nil
-	}
-
-	a.running = true
-	a.retryHosts = nil
-	a.statusPanel.Reset()
-	a.statusPanel.SetRunning(true)
-	a.logsPanel.Clear()
-	a.statusMsg = fmt.Sprintf("Running %s…", req.Playbook.Name)
-
-	// Write vault password to temp file if set.
-	vaultFile := ""
-	if a.vaultPassword != "" {
-		f, err := vault.WriteTempPassword(a.vaultPassword)
-		if err == nil {
-			vaultFile = f
-			a.vaultPasswordFile = f
-		}
-	}
-
-	// Build run record.
-	a.runRecord = &history.Record{
-		ID:           fmt.Sprintf("%d", time.Now().UnixNano()),
+	return a.launch(history.Record{
 		Kind:         "playbook",
 		PlaybookName: req.Playbook.Name,
 		PlaybookPath: req.Playbook.Path,
@@ -1558,144 +1552,108 @@ func (a *App) startRun(req panels.RunRequestMsg) tea.Cmd {
 		ExtraVars:    a.extraVarsRaw,
 		CheckMode:    req.Check,
 		DiffMode:     req.Diff,
-		StartTime:    time.Now(),
-	}
-
-	ctx, cancel := context.WithCancel(a.ctx)
-	a.cancelRun = cancel
-
-	// Merge SSH profile vars with explicit extra-vars (explicit takes precedence).
-	mergedExtra := a.extraVarsRaw
-	if a.sshExtraVars != "" {
-		if mergedExtra != "" {
-			mergedExtra = a.sshExtraVars + " " + mergedExtra
-		} else {
-			mergedExtra = a.sshExtraVars
-		}
-	}
-
-	opts := core.RunOptions{
-		Playbook:          req.Playbook.Path,
-		Inventory:         a.config.InventoryPath,
-		Limit:             req.Limit,
-		Tags:              req.Tags,
-		CheckMode:         req.Check,
-		DiffMode:          req.Diff,
-		ExtraVarsRaw:      mergedExtra,
-		VaultPasswordFile: vaultFile,
-	}
-
-	// Echo the full command as the first log line so the user always knows
-	// exactly what is being executed.
-	a.logsPanel.AddLine(core.LogLine{
-		Text:      "$ " + runner.BuildPlaybookCommand(opts),
-		Level:     core.LogLevelCommand,
-		Timestamp: time.Now(),
 	})
-
-	sendFn := func(m tea.Msg) {
-		if a.program != nil {
-			a.program.Send(m)
-		}
-	}
-	return runner.StreamCmd(ctx, opts, sendFn)
-}
-
-func (a *App) startRunFromHistory(r *history.Record) tea.Cmd {
-	if a.running {
-		a.statusMsg = "A run is already in progress"
-		return nil
-	}
-	if err := runner.CheckBinary(); err != nil {
-		a.statusMsg = err.Error()
-		return nil
-	}
-
-	a.running = true
-	a.retryHosts = nil
-	a.statusPanel.Reset()
-	a.statusPanel.SetRunning(true)
-	a.logsPanel.Clear()
-	a.statusMsg = fmt.Sprintf("Re-running %s from history…", r.PlaybookName)
-
-	a.runRecord = &history.Record{
-		ID:           fmt.Sprintf("%d", time.Now().UnixNano()),
-		Kind:         "playbook",
-		PlaybookName: r.PlaybookName,
-		PlaybookPath: r.PlaybookPath,
-		Inventory:    r.Inventory,
-		Limit:        r.Limit,
-		Tags:         r.Tags,
-		ExtraVars:    r.ExtraVars,
-		CheckMode:    r.CheckMode,
-		DiffMode:     r.DiffMode,
-		StartTime:    time.Now(),
-	}
-
-	ctx, cancel := context.WithCancel(a.ctx)
-	a.cancelRun = cancel
-
-	opts := core.RunOptions{
-		Playbook:     r.PlaybookPath,
-		Inventory:    r.Inventory,
-		Limit:        r.Limit,
-		Tags:         r.Tags,
-		CheckMode:    r.CheckMode,
-		DiffMode:     r.DiffMode,
-		ExtraVarsRaw: r.ExtraVars,
-	}
-
-	sendFn := func(m tea.Msg) {
-		if a.program != nil {
-			a.program.Send(m)
-		}
-	}
-	return runner.StreamCmd(ctx, opts, sendFn)
 }
 
 func (a *App) startAdHoc(opts core.AdHocOptions) tea.Cmd {
-	if a.running {
-		a.statusMsg = "A run is already in progress"
-		return nil
-	}
-	if err := runner.CheckAdHocBinary(); err != nil {
-		a.statusMsg = err.Error()
-		return nil
-	}
-
-	a.running = true
-	a.statusPanel.Reset()
-	a.statusPanel.SetRunning(true)
-	a.logsPanel.Clear()
-	a.statusMsg = fmt.Sprintf("Ad-hoc: ansible %s -m %s", opts.Hosts, opts.Module)
-
-	a.runRecord = &history.Record{
-		ID:           fmt.Sprintf("%d", time.Now().UnixNano()),
+	return a.launch(history.Record{
 		Kind:         "adhoc",
 		PlaybookName: opts.Module,
 		Inventory:    opts.Inventory,
 		Limit:        opts.Hosts,
 		Module:       opts.Module,
 		Args:         opts.Args,
-		StartTime:    time.Now(),
+		Become:       opts.Become,
+	})
+}
+
+// launch starts the run a record describes. New runs, history re-runs and
+// retries all go through here, so they all get the vault password and SSH
+// profile that are active now.
+func (a *App) launch(rec history.Record) tea.Cmd {
+	if a.running || a.linting {
+		a.statusMsg = "A run is already in progress"
+		return nil
 	}
+	check := runner.CheckBinary
+	if rec.Kind == "adhoc" {
+		check = runner.CheckAdHocBinary
+	}
+	if err := check(); err != nil {
+		a.statusMsg = err.Error()
+		return nil
+	}
+
+	playbook := rec.PlaybookPath
+	var env []string
+	if rec.Kind == "role" {
+		if st, err := os.Stat(rec.PlaybookPath); err != nil || !st.IsDir() {
+			a.statusMsg = "Role not found: " + rec.PlaybookPath
+			return nil
+		}
+		roleName := strings.TrimPrefix(rec.PlaybookName, "role:")
+		tmp, err := GenerateTempPlaybook(roleName, rec.Limit)
+		if err != nil {
+			a.statusMsg = "Failed to create temp playbook: " + err.Error()
+			return nil
+		}
+		a.tempPlaybook, playbook = tmp, tmp
+		env = []string{"ANSIBLE_ROLES_PATH=" + rolesPath(filepath.Dir(rec.PlaybookPath))}
+	}
+	if a.vaultPassword != "" {
+		f, err := vault.WriteTempPassword(a.vaultPassword)
+		a.vaultPasswordFile = f
+		if err != nil {
+			a.cleanupVaultFile()
+			a.cleanupTempPlaybook()
+			a.statusMsg = "Could not store the vault password: " + err.Error()
+			return nil
+		}
+	}
+
+	rec.ID = fmt.Sprintf("%d", time.Now().UnixNano())
+	rec.StartTime, rec.EndTime = time.Now(), time.Time{}
+	rec.ExitCode, rec.Canceled, rec.HostStats = 0, false, nil
+	a.runRecord, a.lastRecord = &rec, &rec
+
+	a.running = true
+	a.retryHosts = nil
+	a.statusPanel.Reset()
+	a.statusPanel.SetRunning(true)
+	a.logsPanel.Clear()
+	a.statusMsg = fmt.Sprintf("Running %s…", rec.PlaybookName)
 
 	ctx, cancel := context.WithCancel(a.ctx)
 	a.cancelRun = cancel
 
-	// Echo the full command as the first log line.
-	a.logsPanel.AddLine(core.LogLine{
-		Text:      "$ " + runner.BuildAdHocCommand(opts),
-		Level:     core.LogLevelCommand,
-		Timestamp: time.Now(),
-	})
-
-	sendFn := func(m tea.Msg) {
-		if a.program != nil {
-			a.program.Send(m)
+	// Explicit extra-vars come last so that they win over the SSH profile.
+	extraVars := []string{a.sshExtraVars, rec.ExtraVars}
+	var run tea.Cmd
+	var command string
+	if rec.Kind == "adhoc" {
+		opts := core.AdHocOptions{
+			Hosts: rec.Limit, Inventory: rec.Inventory, Module: rec.Module, Args: rec.Args,
+			Become: rec.Become, ExtraVars: extraVars, VaultPasswordFile: a.vaultPasswordFile,
 		}
+		command, run = runner.BuildAdHocCommand(opts), runner.AdHocStreamCmd(ctx, opts, a.send)
+	} else {
+		opts := core.RunOptions{
+			Playbook: playbook, Inventory: rec.Inventory, Limit: rec.Limit, Tags: rec.Tags,
+			CheckMode: rec.CheckMode, DiffMode: rec.DiffMode, ExtraVars: extraVars,
+			VaultPasswordFile: a.vaultPasswordFile, Env: env,
+		}
+		command, run = runner.BuildPlaybookCommand(opts), runner.StreamCmd(ctx, opts, a.send)
 	}
-	return runner.AdHocStreamCmd(ctx, opts, sendFn)
+
+	// Echo the full command so the user always knows exactly what is executed.
+	a.logsPanel.AddLine(core.LogLine{Text: "$ " + command, Level: core.LogLevelCommand, Timestamp: time.Now()})
+
+	done := make(chan struct{})
+	a.runDone = done
+	return tea.Batch(tick(), func() tea.Msg {
+		defer close(done)
+		return run()
+	})
 }
 
 func (a *App) handleRunFinished(msg runner.RunFinishedMsg) tea.Cmd {
@@ -1711,15 +1669,24 @@ func (a *App) handleRunFinished(msg runner.RunFinishedMsg) tea.Cmd {
 	a.retryHosts = a.statusPanel.FailedHosts()
 
 	// Persist history.
+	name := "playbook"
+	var saveErr error
 	if a.runRecord != nil {
+		name = a.runRecord.PlaybookName
 		a.runRecord.EndTime = time.Now()
 		a.runRecord.ExitCode = msg.ExitCode
 		a.runRecord.HostStats = a.statusPanel.HostStatsMap()
-		go func(r *history.Record) { _ = history.Save(r) }(a.runRecord)
+		a.runRecord.Canceled = msg.Canceled
+		saveErr = history.Save(a.runRecord)
 		a.runRecord = nil
 	}
 
-	if msg.Err != nil {
+	if a.quitting {
+		return tea.Quit
+	}
+	if msg.Canceled {
+		a.statusMsg = "Run stopped"
+	} else if msg.Err != nil {
 		a.statusMsg = "Run error: " + msg.Err.Error()
 	} else if msg.ExitCode == 0 {
 		a.statusMsg = "Completed successfully ✓"
@@ -1731,13 +1698,12 @@ func (a *App) handleRunFinished(msg runner.RunFinishedMsg) tea.Cmd {
 		a.statusMsg = fmt.Sprintf("Exit code %d%s", msg.ExitCode, failStr)
 	}
 
+	if saveErr != nil {
+		a.statusMsg += "  (history not saved: " + saveErr.Error() + ")"
+	}
+
 	// Desktop notification.
-	if a.notifyOnFinish {
-		pbName := a.pbPanel.SelectedPlaybook()
-		name := "playbook"
-		if pbName != nil {
-			name = pbName.Name
-		}
+	if a.notifyOnFinish && !msg.Canceled {
 		dur := ""
 		if msg.Duration > 0 {
 			dur = msg.Duration.Round(time.Second).String()
@@ -1753,74 +1719,21 @@ func (a *App) handleRunFinished(msg runner.RunFinishedMsg) tea.Cmd {
 	return nil
 }
 
-// startRoleRun generates a temp playbook that applies the given role and runs it.
-func (a *App) startRoleRun(req RoleRunMsg) tea.Cmd {
-	if a.running {
-		a.statusMsg = "A run is already in progress"
-		return nil
+// rolesPath puts dir in front of the user's roles path, so that dependencies
+// installed elsewhere are still found.
+func rolesPath(dir string) string {
+	rest := os.Getenv("ANSIBLE_ROLES_PATH")
+	if rest == "" {
+		rest = "~/.ansible/roles:/usr/share/ansible/roles:/etc/ansible/roles"
 	}
-	if err := runner.CheckBinary(); err != nil {
-		a.statusMsg = err.Error()
-		return nil
-	}
-
-	hosts := req.Limit
-	tmpPB, err := GenerateTempPlaybook(req.RoleName, req.RolePath, hosts)
-	if err != nil {
-		a.statusMsg = "Failed to create temp playbook: " + err.Error()
-		return nil
-	}
-	a.tempPlaybook = tmpPB
-
-	a.running = true
-	a.retryHosts = nil
-	a.statusPanel.Reset()
-	a.statusPanel.SetRunning(true)
-	a.logsPanel.Clear()
-	a.statusMsg = fmt.Sprintf("Running role %s…", req.RoleName)
-
-	rolesDir := filepath.Dir(req.RolePath)
-	envVars := []string{"ANSIBLE_ROLES_PATH=" + rolesDir}
-
-	a.runRecord = &history.Record{
-		ID:           fmt.Sprintf("%d", time.Now().UnixNano()),
-		Kind:         "role",
-		PlaybookName: "role:" + req.RoleName,
-		PlaybookPath: tmpPB,
-		Inventory:    req.Inventory,
-		Limit:        hosts,
-		StartTime:    time.Now(),
-	}
-
-	ctx, cancel := context.WithCancel(a.ctx)
-	a.cancelRun = cancel
-
-	opts := core.RunOptions{
-		Playbook:  tmpPB,
-		Inventory: req.Inventory,
-		Limit:     hosts,
-		Env:       envVars,
-	}
-
-	sendFn := func(m tea.Msg) {
-		if a.program != nil {
-			a.program.Send(m)
-		}
-	}
-	return runner.StreamCmd(ctx, opts, sendFn)
+	return dir + ":" + rest
 }
 
 // switchInventory reloads the inventory from a new path.
 func (a *App) switchInventory(path string) tea.Cmd {
 	a.config.InventoryPath = path
 	a.statusMsg = "Switching to " + filepath.Base(path) + "…"
-	return func() tea.Msg {
-		inv, err := inventory.Parse(path)
-		if err != nil {
-			return errMsg{err: fmt.Errorf("parse inventory %s: %w", filepath.Base(path), err)}
-		}
-		return inventoryLoadedMsg{inv: inv, path: path}
-	}
+	return loadInventoryCmd(a.config)
 }
 
 func (a *App) cleanupVaultFile() {
@@ -1840,8 +1753,7 @@ func (a *App) cleanupTempPlaybook() {
 func (a *App) scanVaultCmd() tea.Cmd {
 	workDir := a.config.WorkDir
 	return func() tea.Msg {
-		files := vault.FindEncryptedFiles(workDir)
-		return vaultScanDoneMsg{hasVault: len(files) > 0}
+		return vaultScanDoneMsg{files: vault.FindEncryptedFiles(workDir)}
 	}
 }
 
@@ -1860,23 +1772,19 @@ func truncateStr(s string, max int) string {
 
 func loadInventoryCmd(cfg Config) tea.Cmd {
 	return func() tea.Msg {
+		empty := &core.Inventory{Hosts: map[string]*core.Host{}, Groups: map[string]*core.Group{}}
 		path := cfg.InventoryPath
 		if path == "" {
 			paths := inventory.Discover(cfg.WorkDir)
 			if len(paths) == 0 {
-				return inventoryLoadedMsg{
-					inv: &core.Inventory{
-						Hosts:  make(map[string]*core.Host),
-						Groups: make(map[string]*core.Group),
-					},
-					path: "",
-				}
+				return inventoryLoadedMsg{inv: empty}
 			}
 			path = paths[0]
 		}
 		inv, err := inventory.Parse(path)
 		if err != nil {
-			return errMsg{err: fmt.Errorf("parse inventory %s: %w", filepath.Base(path), err)}
+			// Show no hosts rather than those of the previous inventory.
+			return inventoryLoadedMsg{inv: empty, path: path, err: fmt.Errorf("%s: %w", filepath.Base(path), err)}
 		}
 		return inventoryLoadedMsg{inv: inv, path: path}
 	}
@@ -1940,29 +1848,23 @@ func checkGalaxyBinary() error {
 }
 
 // applyRunProfile loads a saved profile into the active run state.
-func (a *App) applyRunProfile(p runprofiles.Profile) {
-	// Switch inventory if specified and different.
+func (a *App) applyRunProfile(p runprofiles.Profile) tea.Cmd {
+	var cmd tea.Cmd
 	if p.Inventory != "" && p.Inventory != a.config.InventoryPath {
-		_ = a.switchInventory(p.Inventory)
+		cmd = a.switchInventory(p.Inventory)
 	}
-	// Apply playbook selection by name.
-	if p.Playbook != "" {
-		a.pbPanel.SelectByName(p.Playbook)
-	}
-	// Apply limit.
-	if p.Limit != "" {
-		a.pbPanel.SetLimit(p.Limit)
-	}
-	// Apply tags.
-	if len(p.Tags) > 0 {
-		a.pbPanel.SetActiveTags(strings.Join(p.Tags, ","))
-	} else {
-		a.pbPanel.SetActiveTags("")
-	}
-	// Apply extra-vars.
+	// The profile replaces every option: a leftover limit or tag would silently
+	// change what it runs.
+	a.setLimit(p.Limit)
+	a.pbPanel.SetActiveTags(strings.Join(p.Tags, ","))
 	a.extraVarsRaw = p.ExtraVars
 	a.pbPanel.SetExtraVars(p.ExtraVars)
-	// Apply modes.
 	a.pbPanel.SetCheckMode(p.CheckMode)
 	a.pbPanel.SetDiffMode(p.DiffMode)
+
+	a.statusMsg = "Profile loaded: " + p.Name
+	if p.Playbook != "" && !a.pbPanel.SelectByName(p.Playbook) {
+		a.statusMsg = fmt.Sprintf("Profile %s: playbook %q not found, selection unchanged", p.Name, p.Playbook)
+	}
+	return cmd
 }

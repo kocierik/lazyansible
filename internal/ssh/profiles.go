@@ -24,23 +24,34 @@ type Profile struct {
 // suitable for passing as ansible --extra-vars.
 func (p *Profile) ToExtraVarsRaw() string {
 	var parts []string
+	add := func(key, val string) {
+		if strings.ContainsAny(val, " \t\"'\\") {
+			val = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(val) + `"`
+		}
+		parts = append(parts, key+"="+val)
+	}
 	if p.User != "" {
-		parts = append(parts, "ansible_user="+p.User)
+		add("ansible_user", p.User)
 	}
 	if p.KeyFile != "" {
-		parts = append(parts, "ansible_ssh_private_key_file="+p.KeyFile)
+		add("ansible_ssh_private_key_file", p.KeyFile)
 	}
 	if p.Port > 0 && p.Port != 22 {
-		parts = append(parts, fmt.Sprintf("ansible_port=%d", p.Port))
+		add("ansible_port", fmt.Sprint(p.Port))
 	}
+	var sshArgs []string
 	if p.BastionHost != "" {
-		sshArgs := fmt.Sprintf(`ansible_ssh_common_args="-o ProxyJump=%s"`, p.BastionHost)
+		jump := p.BastionHost
 		if p.BastionUser != "" {
-			sshArgs = fmt.Sprintf(`ansible_ssh_common_args="-o ProxyJump=%s@%s"`, p.BastionUser, p.BastionHost)
+			jump = p.BastionUser + "@" + jump
 		}
-		parts = append(parts, sshArgs)
-	} else if p.ExtraArgs != "" {
-		parts = append(parts, fmt.Sprintf(`ansible_ssh_common_args="%s"`, p.ExtraArgs))
+		sshArgs = append(sshArgs, "-o ProxyJump="+jump)
+	}
+	if p.ExtraArgs != "" {
+		sshArgs = append(sshArgs, p.ExtraArgs)
+	}
+	if len(sshArgs) > 0 {
+		add("ansible_ssh_common_args", strings.Join(sshArgs, " "))
 	}
 	return strings.Join(parts, " ")
 }
@@ -93,7 +104,10 @@ func Load() ([]*Profile, error) {
 		return nil, err
 	}
 	var profiles []*Profile
-	return profiles, json.Unmarshal(data, &profiles)
+	if err := json.Unmarshal(data, &profiles); err != nil {
+		return nil, err
+	}
+	return profiles, nil
 }
 
 // Save writes profiles to disk.
@@ -106,7 +120,7 @@ func Save(profiles []*Profile) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return os.WriteFile(path, data, 0o600)
 }
 
 func shortenPath(p string) string {

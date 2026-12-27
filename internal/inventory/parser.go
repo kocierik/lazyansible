@@ -3,10 +3,15 @@ package inventory
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/kocierik/lazyansible/internal/core"
@@ -54,7 +59,7 @@ func Discover(dir string) []string {
 		subdir := filepath.Join(searchDir, "inventories")
 		if entries, err := os.ReadDir(subdir); err == nil {
 			for _, e := range entries {
-				if !e.IsDir() {
+				if !ignoredInDir(e.Name()) {
 					add(filepath.Join(subdir, e.Name()))
 				}
 			}
@@ -63,28 +68,39 @@ func Discover(dir string) []string {
 	return found
 }
 
-// Parse auto-detects and parses an inventory file.
-// After parsing it also merges any group_vars/ and host_vars/ directories
-// found next to the inventory file or in its parent directory (matching
-// standard Ansible lookup order).
+// ignoredInDir reports whether an entry of an inventory directory is not an
+// inventory source itself.
+func ignoredInDir(name string) bool {
+	switch filepath.Ext(name) {
+	case ".cfg", ".retry", ".pyc", ".orig", ".bak", ".md":
+		return true
+	}
+	return name == "group_vars" || name == "host_vars" ||
+		strings.HasPrefix(name, ".") || strings.HasSuffix(name, "~")
+}
+
+// Parse auto-detects and parses an inventory file, or every inventory file of a
+// directory. It also merges any group_vars/ and host_vars/ directories found
+// next to the inventory or in its parent directory (matching standard Ansible
+// lookup order).
 func Parse(path string) (*core.Inventory, error) {
-	ext := strings.ToLower(filepath.Ext(path))
+	st, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	inventoryDir := filepath.Dir(path)
 	var inv *core.Inventory
-	var err error
-	switch ext {
-	case ".yaml", ".yml":
-		inv, err = parseYAML(path)
-	case ".json":
-		inv, err = parseJSON(path)
-	default:
-		inv, err = parseINI(path)
+	if st.IsDir() {
+		inventoryDir = path
+		inv, err = parseDir(path)
+	} else {
+		inv, err = parseFile(path)
 	}
 	if err != nil {
 		return nil, err
 	}
 
 	// Load group_vars/ and host_vars/ from standard Ansible locations.
-	inventoryDir := filepath.Dir(path)
 	searchDirs := []string{inventoryDir}
 	if parent := filepath.Dir(inventoryDir); parent != inventoryDir {
 		searchDirs = append(searchDirs, parent)
@@ -95,6 +111,68 @@ func Parse(path string) (*core.Inventory, error) {
 	}
 
 	return inv, nil
+}
+
+func newInventory() *core.Inventory {
+	return &core.Inventory{
+		Hosts:         make(map[string]*core.Host),
+		Groups:        map[string]*core.Group{"all": {Name: "all", Vars: make(map[string]string)}},
+		OrderedGroups: []string{"all"},
+	}
+}
+
+func parseFile(path string) (*core.Inventory, error) {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".yaml", ".yml":
+		return parseYAML(path)
+	case ".json":
+		return parseJSON(path)
+	default:
+		return parseINI(path)
+	}
+}
+
+func parseDir(dir string) (*core.Inventory, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	inv := newInventory()
+	for _, e := range entries {
+		if e.IsDir() || ignoredInDir(e.Name()) {
+			continue
+		}
+		part, err := parseFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", e.Name(), err)
+		}
+		merge(inv, part)
+	}
+	return inv, nil
+}
+
+func merge(dst, src *core.Inventory) {
+	for name, h := range src.Hosts {
+		d := findOrCreateHost(dst, name)
+		for _, g := range h.Groups {
+			d.Groups = appendUnique(d.Groups, g)
+		}
+		for k, v := range h.Vars {
+			d.Vars[k] = v
+		}
+	}
+	for _, name := range src.OrderedGroups {
+		g, d := src.Groups[name], findOrCreateGroup(dst, name)
+		for _, h := range g.Hosts {
+			d.Hosts = appendUnique(d.Hosts, h)
+		}
+		for _, c := range g.Children {
+			d.Children = appendUnique(d.Children, c)
+		}
+		for k, v := range g.Vars {
+			d.Vars[k] = v
+		}
+	}
 }
 
 // loadGroupVars merges YAML files from a group_vars directory into inv.Groups.
@@ -110,18 +188,22 @@ func loadGroupVars(inv *core.Inventory, dir string) {
 		if e.IsDir() {
 			// Directory form: group_vars/<groupname>/ — load all YAML files inside.
 			groupName := name
-			g := findOrCreateGroup(inv, groupName)
+			g := inv.Groups[groupName]
+			if g == nil {
+				continue // ansible ignores vars of groups that do not exist
+			}
 			subEntries, _ := os.ReadDir(filepath.Join(dir, name))
 			for _, se := range subEntries {
-				if !se.IsDir() && isYAMLFile(se.Name()) {
+				if !se.IsDir() && isVarsFile(se.Name()) {
 					mergeYAMLFile(filepath.Join(dir, name, se.Name()), g.Vars)
 				}
 			}
-		} else if isYAMLFile(name) {
+		} else if isVarsFile(name) {
 			// Flat file: group_vars/webservers.yml → group name is stem.
 			groupName := yamlStem(name)
-			g := findOrCreateGroup(inv, groupName)
-			mergeYAMLFile(filepath.Join(dir, name), g.Vars)
+			if g := inv.Groups[groupName]; g != nil {
+				mergeYAMLFile(filepath.Join(dir, name), g.Vars)
+			}
 		}
 	}
 }
@@ -136,17 +218,21 @@ func loadHostVars(inv *core.Inventory, dir string) {
 		name := e.Name()
 		if e.IsDir() {
 			hostName := name
-			h := findOrCreateHost(inv, hostName)
+			h := inv.Hosts[hostName]
+			if h == nil {
+				continue
+			}
 			subEntries, _ := os.ReadDir(filepath.Join(dir, name))
 			for _, se := range subEntries {
-				if !se.IsDir() && isYAMLFile(se.Name()) {
+				if !se.IsDir() && isVarsFile(se.Name()) {
 					mergeYAMLFile(filepath.Join(dir, name, se.Name()), h.Vars)
 				}
 			}
-		} else if isYAMLFile(name) {
+		} else if isVarsFile(name) {
 			hostName := yamlStem(name)
-			h := findOrCreateHost(inv, hostName)
-			mergeYAMLFile(filepath.Join(dir, name), h.Vars)
+			if h := inv.Hosts[hostName]; h != nil {
+				mergeYAMLFile(filepath.Join(dir, name), h.Vars)
+			}
 		}
 	}
 }
@@ -199,7 +285,7 @@ func yamlValueString(v interface{}) string {
 			return "true"
 		}
 		return "false"
-	case int, int64, float64:
+	case int, int64, float64, json.Number:
 		return fmt.Sprintf("%v", val)
 	default:
 		// For maps/slices, re-marshal to compact YAML.
@@ -211,13 +297,19 @@ func yamlValueString(v interface{}) string {
 	}
 }
 
-func isYAMLFile(name string) bool {
-	ext := strings.ToLower(filepath.Ext(name))
-	return ext == ".yml" || ext == ".yaml"
+// isVarsFile accepts what ansible accepts: .yml, .yaml, .json or no extension.
+// A dotted name without a known extension is a host name (host_vars/web1.lan).
+func isVarsFile(name string) bool {
+	return !strings.HasPrefix(name, ".") && !strings.HasSuffix(name, "~") && !strings.HasSuffix(name, ".md")
 }
 
 func yamlStem(name string) string {
-	return strings.TrimSuffix(strings.TrimSuffix(name, ".yaml"), ".yml")
+	for _, ext := range []string{".yml", ".yaml", ".json"} {
+		if stem, ok := strings.CutSuffix(name, ext); ok {
+			return stem
+		}
+	}
+	return name
 }
 
 // ─── INI parser ──────────────────────────────────────────────────────────────
@@ -229,35 +321,22 @@ func parseINI(path string) (*core.Inventory, error) {
 	}
 	defer f.Close()
 
-	inv := &core.Inventory{
-		Hosts:  make(map[string]*core.Host),
-		Groups: make(map[string]*core.Group),
-	}
-
-	// "all" group always exists.
-	inv.Groups["all"] = &core.Group{
-		Name: "all",
-		Vars: make(map[string]string),
-	}
-	inv.OrderedGroups = []string{"all"}
+	inv := newInventory()
 
 	currentGroup := "ungrouped"
 	inVars := false
 	inChildren := false
 
-	ensureGroup := func(name string) *core.Group {
-		if g, ok := inv.Groups[name]; ok {
-			return g
-		}
-		g := &core.Group{Name: name, Vars: make(map[string]string)}
-		inv.Groups[name] = g
-		inv.OrderedGroups = append(inv.OrderedGroups, name)
-		return g
-	}
+	ensureGroup := func(name string) *core.Group { return findOrCreateGroup(inv, name) }
 
+	first := true
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
+		if first && strings.HasPrefix(line, "#!") {
+			return nil, errors.New("inventory scripts cannot be browsed (runs still use them)")
+		}
+		first = false
 
 		// Skip blank lines and comments.
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
@@ -265,8 +344,8 @@ func parseINI(path string) (*core.Inventory, error) {
 		}
 
 		// Section header: [groupname], [groupname:vars], [groupname:children]
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section := line[1 : len(line)-1]
+		if m := sectionLine.FindStringSubmatch(line); m != nil {
+			section := m[1]
 			inVars = false
 			inChildren = false
 
@@ -288,7 +367,7 @@ func parseINI(path string) (*core.Inventory, error) {
 		if inVars {
 			key, val := splitKeyVal(line)
 			if key != "" {
-				inv.Groups[currentGroup].Vars[key] = val
+				inv.Groups[currentGroup].Vars[key] = unquote(val)
 			}
 			continue
 		}
@@ -302,39 +381,125 @@ func parseINI(path string) (*core.Inventory, error) {
 		}
 
 		// Host line: hostname [key=val ...]
-		fields := strings.Fields(line)
+		fields := splitFields(line)
 		if len(fields) == 0 {
 			continue
 		}
-		hostName := fields[0]
-
-		host, exists := inv.Hosts[hostName]
-		if !exists {
-			host = &core.Host{Name: hostName, Vars: make(map[string]string)}
-			inv.Hosts[hostName] = host
-		}
-		host.Groups = appendUnique(host.Groups, currentGroup)
-
-		// Inline variables.
-		for _, kv := range fields[1:] {
-			k, v := splitKeyVal(kv)
-			if k != "" {
-				host.Vars[k] = v
-			}
-		}
-
-		// Add host to group.
+		names, port := expandHosts(fields[0])
 		g := ensureGroup(currentGroup)
-		g.Hosts = appendUnique(g.Hosts, hostName)
+		for _, hostName := range names {
+			host := findOrCreateHost(inv, hostName)
+			host.Groups = appendUnique(host.Groups, currentGroup)
+			if port != "" {
+				host.Vars["ansible_port"] = port
+			}
+			for _, kv := range fields[1:] {
+				if k, v := splitKeyVal(kv); k != "" {
+					host.Vars[k] = v
+				}
+			}
+			g.Hosts = appendUnique(g.Hosts, hostName)
 
-		// Every host belongs to "all".
-		inv.Groups["all"].Hosts = appendUnique(inv.Groups["all"].Hosts, hostName)
+			// Every host belongs to "all".
+			inv.Groups["all"].Hosts = appendUnique(inv.Groups["all"].Hosts, hostName)
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("scan inventory: %w", err)
 	}
 	return inv, nil
+}
+
+var (
+	sectionLine = regexp.MustCompile(`^\[([^\]]+)\]\s*(?:[#;].*)?$`)
+	hostRange   = regexp.MustCompile(`\[(\w+):(\w+)(?::(\d+))?\]`)
+	hostPort    = regexp.MustCompile(`^([^:]+):(\d+)$`)
+)
+
+// splitFields splits a host line on blanks, honouring quotes and # comments.
+func splitFields(line string) []string {
+	var fields []string
+	var cur strings.Builder
+	var quote rune
+	inField := false
+	end := func() {
+		if inField {
+			fields = append(fields, cur.String())
+			cur.Reset()
+			inField = false
+		}
+	}
+	for _, r := range line {
+		switch {
+		case quote != 0 && r == quote:
+			quote = 0
+		case quote != 0:
+			cur.WriteRune(r)
+		case r == '"' || r == '\'':
+			quote, inField = r, true
+		case r == ' ' || r == '\t':
+			end()
+		case r == '#' && !inField:
+			return fields
+		default:
+			cur.WriteRune(r)
+			inField = true
+		}
+	}
+	end()
+	return fields
+}
+
+func unquote(s string) string {
+	if len(s) >= 2 && (s[0] == '"' || s[0] == '\'') && s[len(s)-1] == s[0] {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+// maxRange bounds one host range so that a typo cannot exhaust memory.
+const maxRange = 65536
+
+// expandHosts expands "web[01:03].lan" style ranges and splits off a ":port".
+func expandHosts(pattern string) (names []string, port string) {
+	loc := hostRange.FindStringSubmatchIndex(pattern)
+	if loc == nil {
+		if m := hostPort.FindStringSubmatch(pattern); m != nil {
+			return []string{m[1]}, m[2]
+		}
+		return []string{pattern}, ""
+	}
+	from, to, step := pattern[loc[2]:loc[3]], pattern[loc[4]:loc[5]], 1
+	if loc[6] >= 0 {
+		step, _ = strconv.Atoi(pattern[loc[6]:loc[7]])
+	}
+	var items []string
+	lo, err1 := strconv.Atoi(from)
+	hi, err2 := strconv.Atoi(to)
+	switch {
+	case step < 1:
+	case err1 == nil && err2 == nil && hi-lo < maxRange:
+		width := 0
+		if from[0] == '0' {
+			width = len(from)
+		}
+		for i := lo; i <= hi; i += step {
+			items = append(items, fmt.Sprintf("%0*d", width, i))
+		}
+	case len(from) == 1 && len(to) == 1:
+		for c := int(from[0]); c <= int(to[0]); c += step {
+			items = append(items, string(rune(c)))
+		}
+	}
+	if items == nil {
+		return []string{pattern}, "" // not a valid range: show it as written
+	}
+	for _, it := range items {
+		sub, p := expandHosts(pattern[:loc[0]] + it + pattern[loc[1]:])
+		names, port = append(names, sub...), p
+	}
+	return names, port
 }
 
 func splitKeyVal(s string) (string, string) {
@@ -356,15 +521,7 @@ func appendUnique(slice []string, s string) []string {
 
 // ─── YAML parser ─────────────────────────────────────────────────────────────
 
-// docInventory matches Ansible's structured inventory (YAML or JSON).
-type docInventory struct {
-	All struct {
-		Hosts    map[string]map[string]interface{} `yaml:"hosts" json:"hosts"`
-		Vars     map[string]interface{}            `yaml:"vars" json:"vars"`
-		Children map[string]docGroup               `yaml:"children" json:"children"`
-	} `yaml:"all" json:"all"`
-}
-
+// docGroup is one group of a structured inventory (YAML or JSON).
 type docGroup struct {
 	Hosts    map[string]map[string]interface{} `yaml:"hosts" json:"hosts"`
 	Vars     map[string]interface{}            `yaml:"vars" json:"vars"`
@@ -396,96 +553,63 @@ func parseJSON(path string) (*core.Inventory, error) {
 }
 
 func parseStructuredInventory(data []byte, asJSON bool) (*core.Inventory, error) {
-	var raw docInventory
+	// Top-level keys are groups; "all" is optional.
+	var doc map[string]docGroup
 	var err error
 	if asJSON {
-		err = json.Unmarshal(data, &raw)
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber() // keep 1000000 from becoming 1e+06
+		err = dec.Decode(&doc)
 	} else {
-		err = yaml.Unmarshal(data, &raw)
+		err = yaml.Unmarshal(data, &doc)
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	inv := &core.Inventory{
-		Hosts:  make(map[string]*core.Host),
-		Groups: make(map[string]*core.Group),
+	inv := newInventory()
+	for _, name := range sortedKeys(doc) {
+		processDocGroup(inv, name, doc[name])
 	}
-
-	allGroup := &core.Group{Name: "all", Vars: make(map[string]string)}
-	inv.Groups["all"] = allGroup
-	inv.OrderedGroups = []string{"all"}
-
-	hasAllKey := len(raw.All.Hosts) > 0 || len(raw.All.Children) > 0 || len(raw.All.Vars) > 0
-
-	if hasAllKey {
-		for hostName, hostVars := range raw.All.Hosts {
-			host := &core.Host{
-				Name:   hostName,
-				Groups: []string{"all"},
-				Vars:   toStringMap(hostVars),
-			}
-			inv.Hosts[hostName] = host
-			allGroup.Hosts = appendUnique(allGroup.Hosts, hostName)
-		}
-		for groupName, groupData := range raw.All.Children {
-			processDocGroup(inv, groupName, groupData)
-		}
-	} else {
-		var flat map[string]docGroup
-		if asJSON {
-			err = json.Unmarshal(data, &flat)
-		} else {
-			err = yaml.Unmarshal(data, &flat)
-		}
-		if err == nil && len(flat) > 0 {
-			for groupName, groupData := range flat {
-				processDocGroup(inv, groupName, groupData)
-			}
-		}
-	}
-
 	return inv, nil
 }
 
 func processDocGroup(inv *core.Inventory, name string, data docGroup) {
-	g, ok := inv.Groups[name]
-	if !ok {
-		g = &core.Group{Name: name, Vars: make(map[string]string)}
-		inv.Groups[name] = g
-		inv.OrderedGroups = append(inv.OrderedGroups, name)
-	}
-
+	g := findOrCreateGroup(inv, name)
 	for k, v := range data.Vars {
-		g.Vars[k] = fmt.Sprintf("%v", v)
+		g.Vars[k] = yamlValueString(v)
 	}
 
-	for hostName, hostVars := range data.Hosts {
-		host, exists := inv.Hosts[hostName]
-		if !exists {
-			host = &core.Host{Name: hostName, Vars: make(map[string]string)}
-			inv.Hosts[hostName] = host
+	for _, pattern := range sortedKeys(data.Hosts) {
+		names, port := expandHosts(pattern)
+		for _, hostName := range names {
+			host := findOrCreateHost(inv, hostName)
+			host.Groups = appendUnique(host.Groups, name)
+			if port != "" {
+				host.Vars["ansible_port"] = port
+			}
+			for k, v := range data.Hosts[pattern] {
+				host.Vars[k] = yamlValueString(v)
+			}
+			g.Hosts = appendUnique(g.Hosts, hostName)
+			inv.Groups["all"].Hosts = appendUnique(inv.Groups["all"].Hosts, hostName)
 		}
-		host.Groups = appendUnique(host.Groups, name)
-
-		for k, v := range toStringMap(hostVars) {
-			host.Vars[k] = v
-		}
-
-		g.Hosts = appendUnique(g.Hosts, hostName)
-		inv.Groups["all"].Hosts = appendUnique(inv.Groups["all"].Hosts, hostName)
 	}
 
-	for childName, childData := range data.Children {
-		g.Children = appendUnique(g.Children, childName)
-		processDocGroup(inv, childName, childData)
+	for _, childName := range sortedKeys(data.Children) {
+		if name != "all" { // every group is below "all" already
+			g.Children = appendUnique(g.Children, childName)
+		}
+		processDocGroup(inv, childName, data.Children[childName])
 	}
 }
 
-func toStringMap(m map[string]interface{}) map[string]string {
-	out := make(map[string]string, len(m))
-	for k, v := range m {
-		out[k] = fmt.Sprintf("%v", v)
+// sortedKeys makes the display order stable: Go maps iterate at random.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
 	}
-	return out
+	sort.Strings(keys)
+	return keys
 }

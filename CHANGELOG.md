@@ -7,7 +7,37 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- **Command palette** (`:`) — search and run any command
+- **Stop** (`S`) — interrupts ansible and all its child processes, then kills what is left after 5 seconds
+- **Variable browser** (`v`) — effective variables of a host or group, with their source
+- **Filters** (`/`) in the Inventory and Playbooks panels
+- **Per-host logs** — `enter` on a host in the Status panel; per-host task counters and the current task
+- **Multi-host limit** — `space` adds hosts to the run limit; `esc` or a second `enter` clears it
+- Long log lines wrap (`w` toggles); mouse click selects, wheel scrolls
+- Inventory shown as a real group tree; inventory **directories**, host ranges (`web[01:20]`), `host:port`, quoted values and comments are supported
+
+### Changed
+- `R` runs the last run again on the failed hosts (after asking) instead of only setting the limit
+- Quitting during a run and running a role ask for confirmation
+- `/` starts filtering in the tags browser; letters no longer filter directly
+- Shortcuts in the README now match the app (`V` vault, `e` extra-vars)
+
 ### Fixed
+- Crash at startup on terminals narrower than about 100 columns
+- App stuck on "running" forever, with lost output, when a run finished while an overlay was open
+- Run hanging forever on an output line longer than 64 KB
+- Quitting could leave ansible processes behind
+- Spaces could not be typed in ad-hoc arguments and in the log search
+- Unreachable hosts were counted as failed; ad-hoc runs showed no host status
+- Ad-hoc and role runs could not be repeated from the history; re-runs and ad-hoc commands ignored the vault password and SSH profile
+- Loading a run profile did not switch the inventory and kept the previous limit
+- `default_check_mode` and `default_diff_mode` were ignored
+- Exports lacked the run metadata; notifications named the selected playbook instead of the one that ran
+- Groups were listed in random order for YAML / JSON inventories, and parent groups showed 0 hosts
+- `$EDITOR` with arguments (`code --wait`); inventory and playbooks are reloaded after editing
+- History and SSH profile files are now readable only by their owner (extra-vars may hold secrets)
+- `--version` and the header report the real version
 - Auto-discovered inventory path is now stored and passed to Ansible as **`-i`** (runs from the TUI no longer omit the inventory file)
 - Discovery order prefers **`inventory`** and **`hosts`** (no extension) before `*.yml` / `*.yaml`, matching common project layouts
 

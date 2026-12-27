@@ -67,13 +67,7 @@ func (a *AdHocOverlay) switchFocus(dir int) {
 func (a *AdHocOverlay) Update(msg tea.Msg) tea.Cmd {
 	key, ok := msg.(tea.KeyMsg)
 	if !ok {
-		var cmd tea.Cmd
-		if a.focusIdx == 0 {
-			a.moduleInput, cmd = a.moduleInput.Update(msg)
-		} else {
-			a.argsInput, cmd = a.argsInput.Update(msg)
-		}
-		return cmd
+		return a.updateInput(msg)
 	}
 
 	switch key.String() {
@@ -87,8 +81,9 @@ func (a *AdHocOverlay) Update(msg tea.Msg) tea.Cmd {
 		// Space on the become row toggles it.
 		if a.focusIdx == 2 {
 			a.become = !a.become
+			return nil
 		}
-		return nil
+		return a.updateInput(msg)
 	case "enter":
 		if a.focusIdx == 2 {
 			// On the become row, Enter also toggles.
@@ -108,14 +103,19 @@ func (a *AdHocOverlay) Update(msg tea.Msg) tea.Cmd {
 		}
 		return func() tea.Msg { return AdHocRunMsg{Opts: opts} }
 	default:
-		var cmd tea.Cmd
-		if a.focusIdx == 0 {
-			a.moduleInput, cmd = a.moduleInput.Update(msg)
-		} else if a.focusIdx == 1 {
-			a.argsInput, cmd = a.argsInput.Update(msg)
-		}
-		return cmd
+		return a.updateInput(msg)
 	}
+}
+
+func (a *AdHocOverlay) updateInput(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	switch a.focusIdx {
+	case 0:
+		a.moduleInput, cmd = a.moduleInput.Update(msg)
+	case 1:
+		a.argsInput, cmd = a.argsInput.Update(msg)
+	}
+	return cmd
 }
 
 func (a *AdHocOverlay) View() string {
@@ -164,7 +164,7 @@ func (a *AdHocOverlay) View() string {
 	}
 	sb.WriteString(becomeLabel + becomeVal + "\n\n")
 
-	sb.WriteString(overlayHintStyle.Render("[tab] switch  [space/enter] toggle become  [enter on run fields] run  [esc] cancel"))
+	sb.WriteString(overlayHintStyle.Render("[tab] next field  [enter] run  [space] toggle become  [esc] cancel"))
 
 	return overlayBoxStyle.
 		Width(boxW).
