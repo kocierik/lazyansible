@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -39,11 +40,17 @@ func TestStreamHandlesVeryLongLines(t *testing.T) {
 }
 
 func TestStreamCancelStopsChildren(t *testing.T) {
-	requireSh(t)
+	name, args := "sh", []string{"-c", "sleep 20; true"}
+	if runtime.GOOS == "windows" {
+		// Git's sh detaches its children from the Windows process tree.
+		name, args = "cmd", []string{"/c", "ping -n 20 127.0.0.1"}
+	} else {
+		requireSh(t)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	res := stream(ctx, "sh", []string{"-c", "sleep 20; true"}, nil, func(tea.Msg) {}).(RunFinishedMsg)
+	res := stream(ctx, name, args, nil, func(tea.Msg) {}).(RunFinishedMsg)
 	if !res.Canceled || time.Since(start) > 3*time.Second {
 		t.Fatalf("took %v, result %+v", time.Since(start), res)
 	}
