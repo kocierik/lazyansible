@@ -5,7 +5,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ---
 
-## [Unreleased]
+## [1.1.0] — 2026-12-28
 
 ### Added
 - **Command palette** (`:`) — search and run any command
@@ -38,6 +38,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - `$EDITOR` with arguments (`code --wait`); inventory and playbooks are reloaded after editing
 - History and SSH profile files are now readable only by their owner (extra-vars may hold secrets)
 - `--version` and the header report the real version
+- The Galaxy install form closed, losing the typed text, when the list finished loading
+
+---
+
+## [1.0.4] — 2026-04-05
+
+### Fixed
 - Auto-discovered inventory path is now stored and passed to Ansible as **`-i`** (runs from the TUI no longer omit the inventory file)
 - Discovery order prefers **`inventory`** and **`hosts`** (no extension) before `*.yml` / `*.yaml`, matching common project layouts
 
