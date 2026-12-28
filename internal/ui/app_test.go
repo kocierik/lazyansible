@@ -306,3 +306,15 @@ func TestLaunchHistoryAndRetry(t *testing.T) {
 		t.Errorf("role record must keep the role path, got %s", a.lastRecord.PlaybookPath)
 	}
 }
+
+func TestGalaxyLoadKeepsInstallFormOpen(t *testing.T) {
+	g := newGalaxyOverlay(100, 30)
+	g.Load()
+	g.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("i")})
+	g.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("geer")})
+	g.Update(galaxyLoadedMsg{})
+	g.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("ling")})
+	if g.mode != galaxyModeInstall || g.input.Value() != "geerling" {
+		t.Fatalf("mode %v, input %q", g.mode, g.input.Value())
+	}
+}
