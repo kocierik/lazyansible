@@ -129,10 +129,6 @@ func (g *GalaxyOverlay) Update(msg tea.Msg) tea.Cmd {
 		if m.colsErr != nil {
 			g.colsErr = m.colsErr.Error()
 		}
-		// After loading, if we just finished an install switch to result view.
-		if g.mode != galaxyModeResult {
-			g.mode = galaxyModeList
-		}
 		return nil
 
 	case galaxyInstallDoneMsg:
